@@ -4,7 +4,6 @@
  *   /api/register  POST  注册主公（名号已存在则重置开新局；不带 reset 则续档）
  *   /api/state     POST  获取完整游戏状态（含 config 与离线结算）
  *   /api/action    POST  执行动作（build / demolish / train / deployHero / mine / sync / recruit / conquer）
- *   /api/leaderboard GET 天下排行榜
  *   其他路径        由 ASSETS 静态资源处理（public/）
  */
 import { PROVINCES, PROVINCE_BY_ID, BUILDINGS, UNITS, HERO_UNIT, MINES, MAP_W, MAP_H } from './data.js';
@@ -254,13 +253,16 @@ async function handleAction(db, playerId, body, vars) {
     if ((base.fallen || []).map(Number).includes(Number(g.id))) return fail('这位武将已阵亡，此役不能再用');
     if (base.units.some((u) => u.heroId === g.id)) return fail('这位武将已在阵中');
     if (foodUsed(base) + HERO_UNIT.food > foodCap(base)) return fail('粮草不足，无法请出武将');
+    const heroAtk = Math.round((Number(g.attack) || 70) * 0.75);
+    const heroHp = 400 + Math.round((Number(g.defense) || 70) * 4);
     base.units.push({
       id: `h_${g.id}`,
       type: 'hero',
       heroId: g.id,
       heroName: g.name,
-      hp: HERO_UNIT.hp,
-      atk: HERO_UNIT.atk,
+      hp: heroHp,
+      maxHp: heroHp,
+      atk: heroAtk,
       range: HERO_UNIT.range,
       speed: HERO_UNIT.speed,
     });
@@ -269,9 +271,9 @@ async function handleAction(db, playerId, body, vars) {
     return ok({ message: `${g.name}提刀上马，随军出征！`, base: serializeBase(base), rev: rev + 1 });
   }
 
-  // ---- 辎重车交银（每趟 1~50）----
+  // ---- 辎重车交银（固定 30/趟，金额由服务端定，客户端不能报数）----
   if (action === 'mine') {
-    const amount = Math.min(50, Math.max(1, Math.floor(Number(body.amount) || 0)));
+    const amount = 30;
     base.silver += amount;
     const c5 = await saveOrConflict(db, playerId, base, rev);
     if (c5) return c5;
@@ -333,17 +335,36 @@ async function handleAction(db, playerId, body, vars) {
     }
 
     // 4) 单位：类型合法、血量不超上限、最多 200 支
+    //    P3：攻击/射程/速度一律由服务端按「武将卡面 / 兵种表」重算，客户端传什么都不认
+    const heroStats = new Map();
+    const gro = await db.prepare('SELECT id, name, attack, defense FROM generals WHERE player_id=?').bind(playerId).all();
+    for (const g of ((gro && gro.results) || [])) heroStats.set(Number(g.id), g);
     const units = [];
     for (const u of incoming.units) {
-      if (u.type !== 'hero' && !UNITS[u.type]) continue;
-      const max = u.type === 'hero'
-        ? (Number(u.maxHp) > 0 ? Math.min(1200, Number(u.maxHp)) : HERO_UNIT.hp)
-        : UNITS[u.type].hp;
-      units.push({
-        ...u,
-        id: String(u.id || `u_${units.length}`),
-        hp: Math.max(1, Math.min(max, Math.floor(Number(u.hp) || 1))),
-      });
+      if (u.type === 'hero') {
+        const hid = Number(u.heroId);
+        if (fallen.includes(hid)) continue; // 已阵亡的武将不许再写回部队
+        const g = heroStats.get(hid);
+        if (!g) continue; // 没有这位武将，丢弃
+        const maxHp = 400 + Math.round((Number(g.defense) || 70) * 4);
+        units.push({
+          id: String(u.id || `h_${g.id}`),
+          type: 'hero', heroId: Number(g.id), heroName: g.name,
+          hp: Math.max(1, Math.min(maxHp, Math.floor(Number(u.hp) || 1))),
+          maxHp, atk: Math.round((Number(g.attack) || 70) * 0.75),
+          range: HERO_UNIT.range, speed: HERO_UNIT.speed,
+        });
+      } else if (UNITS[u.type]) {
+        const def = UNITS[u.type];
+        units.push({
+          id: String(u.id || `u_${units.length}`),
+          type: u.type,
+          hp: Math.max(1, Math.min(def.hp, Math.floor(Number(u.hp) || 1))),
+          maxHp: def.hp, atk: def.atk, range: def.range, speed: def.speed,
+        });
+      } else {
+        continue;
+      }
       if (units.length >= 200) break;
     }
 
@@ -379,15 +400,16 @@ async function handleAction(db, playerId, body, vars) {
   // ---- 招募武将（抽卡）----
   if (action === 'recruit') {
     const general = rollGeneral();
-    if (base.silver < general.cost) return fail('银两不足，招募失败', 400, { recruitCost: general.cost });
+    const RECRUIT_COST = 200; // P3：招募固定 200 银，不再按卡面价格抽
+    if (base.silver < RECRUIT_COST) return fail('银两不足，招募需 200 两', 400, { recruitCost: RECRUIT_COST });
     await db
       .prepare('INSERT INTO generals (player_id, name, tier, attack, defense, loyalty, cost, created_at) VALUES (?,?,?,?,?,?,?,?)')
       .bind(playerId, general.name, general.tier, general.attack, general.defense, general.loyalty, general.cost, Date.now())
       .run();
-    base.silver -= general.cost;
+    base.silver -= RECRUIT_COST;
     const c6 = await saveOrConflict(db, playerId, base, rev);
     if (c6) return c6;
-    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！`, general, base: serializeBase(base), rev: rev + 1 });
+    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！·花银 200 两`, general, base: serializeBase(base), rev: rev + 1 });
   }
 
   return fail('未知操作');
@@ -502,23 +524,6 @@ export default {
       const playerId = Number(body?.playerId);
       if (!playerId || !body?.action) return fail('参数不完整');
       return handleAction(env.DB, playerId, body, env);
-    }
-
-    // 排行榜
-    if (url.pathname === '/api/leaderboard' && request.method === 'GET') {
-      const rows = await env.DB
-        .prepare('SELECT id, name, base FROM players')
-        .all();
-      const list = rows.results
-        .map((r) => {
-          const base = safeParse(r.base, null);
-          const provinces = base && Array.isArray(base.provinces) ? base.provinces.length : 0;
-          return { id: r.id, name: r.name, provinces, silver: base ? base.silver : 0 };
-        })
-        .sort((a, b) => b.provinces - a.provinces || b.silver - a.silver)
-        .slice(0, 20)
-        .map((r, i) => ({ rank: i + 1, ...r }));
-      return ok({ list });
     }
 
     // 其余请求交给静态资源（public/）
