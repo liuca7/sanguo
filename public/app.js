@@ -23,6 +23,7 @@ const CELL = 32;
 const state = {
   playerId: null,
   name: null,
+  rev: 0,          // 存档版本号（服务端乐观锁）
   config: null,
   base: null,
   generals: [],
@@ -52,6 +53,19 @@ const ui = {
   heroRevive: [],      // [{unit, reviveT}]
 };
 
+/* ==================== 存档版本（P1 乐观锁） ==================== */
+function adoptRev(r) {
+  if (r && Number.isFinite(Number(r.rev))) state.rev = Number(r.rev);
+}
+function onStale(r) {
+  if (r && r.code === 'STALE') {
+    toast('存档已在别处更新，正在同步…');
+    loadState();
+    return true;
+  }
+  return false;
+}
+
 /* ==================== 配置 ==================== */
 function cfgBuildings() { return state.config.BUILDINGS; }
 function cfgUnits() { return state.config.UNITS; }
@@ -61,7 +75,8 @@ function cfgProvince(id) { return state.config.PROVINCES.find((p) => p.id === id
 async function enterGame() {
   const name = $('#player-name').value.trim();
   if (!name) { $('#login-msg').textContent = '请留下主公名号'; return; }
-  const r = await post('/api/register', { name });
+  // 点「入主中原」= 主动开新局（刷新页面不会重置）
+  const r = await post('/api/register', { name, reset: true });
   if (!r.ok) { $('#login-msg').textContent = r.error || '进入失败'; return; }
   state.playerId = r.playerId;
   state.name = r.name;
@@ -71,12 +86,14 @@ async function enterGame() {
   $('#game').classList.remove('hidden');
   resizeCanvas();
   startLoop();
+  if (r.reset) setTimeout(() => toast('新的一局，汉室待兴', 5000), 300);
 }
 
 async function loadState() {
   const r = await post('/api/state', { playerId: state.playerId });
   if (!r.ok || !r.state) return;
   const s = r.state;
+  state.rev = Number(s.rev) || 0;
   state.config = s.config;
   state.base = s.base;
   state.generals = s.generals;
@@ -354,16 +371,18 @@ function killPlayerUnit(unit) {
   ui.selected = ui.selected.filter((u) => u.id !== unit.id);
 }
 
-function conquerCamp(camp) {
-  camp.hp = 0;
+async function conquerCamp(camp) {
+  camp.hp = 1; // 不能给 0：sync 只允许存到 1，清零必须由服务端 conquer 完成
   camp.active = false;
+  await syncNow(); // 先把“敌营已破”落库
+  const r = await post('/api/action', { playerId: state.playerId, action: 'conquer', provinceId: camp.provinceId, rev: state.rev });
+  if (onStale(r)) return;
+  if (!r.ok) { toast(r.error || '占领失败'); loadState(); return; }
+  adoptRev(r);
+  state.base.silver = r.base.silver;
   state.provinces.push(camp.provinceId);
-  state.base.enemyHp[camp.provinceId] = 0;
-  // 占领奖励银两（与后端战报一致）
-  const reward = Math.floor(camp.p.garrison * 0.3);
-  state.base.silver += reward;
   state.camps = state.camps.filter((c) => c.provinceId !== camp.provinceId);
-  toast(`捷报！攻克${camp.p.name}，州郡归心，缴获银两 ${reward}`, 6000);
+  toast(`捷报！攻克${camp.p.name}，州郡归心，缴获银两 ${r.reward}`, 6000);
   if (state.provinces.length >= state.config.PROVINCES.length) {
     state.victory = true;
     toast('天下归一！主公一统十三州！', 10000);
@@ -373,7 +392,6 @@ function conquerCamp(camp) {
   }
   pushBattle('win', camp.p);
   renderUI();
-  syncNow();
 }
 
 /* ==================== 粒子 ==================== */
@@ -521,8 +539,10 @@ function updateMiner(u, dt) {
     case 'unload':
       u.mineTimer -= dt;
       if (u.mineTimer <= 0) {
-        post('/api/action', { playerId: state.playerId, action: 'mine', amount: 50 }).then((r) => {
+        post('/api/action', { playerId: state.playerId, action: 'mine', amount: 50, rev: state.rev }).then((r) => {
+          if (onStale(r)) return;
           if (r.ok) {
+            adoptRev(r);
             state.base.silver = r.base.silver;
             renderResources();
           }
@@ -690,18 +710,21 @@ function resizeCanvas() {
   canvas.style.width = canvasW + 'px';
   canvas.style.height = canvasH + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (!ui.camera.initialized) {
-    ui.camera.initialized = true;
-    if (state.config) fitCamera();
-  }
+  // 注意：config 未加载时不能把 initialized 置位，否则 loadState 后永远不再 fit（曾导致开局看不到基地）
+  if (state.config && !ui.camera.initialized) fitCamera();
 }
 
-function fitCamera() {
+function fitCamera(focusHome = true) {
   const { MAP_W, MAP_H } = state.config;
-  const zoom = Math.min(canvasW / (MAP_W * CELL), canvasH / (MAP_H * CELL)) * 0.92;
-  ui.camera.zoom = Math.max(0.12, zoom);
-  ui.camera.ox = (canvasW - MAP_W * CELL * ui.camera.zoom) / 2;
-  ui.camera.oy = (canvasH - MAP_H * CELL * ui.camera.zoom) / 2;
+  const fitZoom = Math.min(canvasW / (MAP_W * CELL), canvasH / (MAP_H * CELL)) * 0.92;
+  // 开局比全图更近，先看清自家营地（小地图在 P4 再加）
+  ui.camera.zoom = Math.max(0.12, Math.min(0.62, Math.max(fitZoom, 0.5)));
+  const focus = (state.config.PROVINCES.find((p) => p.home) || { camp: { x: MAP_W / 2, y: MAP_H / 2 } }).camp;
+  const wx = focusHome ? focus.x : MAP_W / 2;
+  const wy = focusHome ? focus.y : MAP_H / 2;
+  ui.camera.ox = canvasW / 2 - wx * CELL * ui.camera.zoom;
+  ui.camera.oy = canvasH / 2 - wy * CELL * ui.camera.zoom;
+  ui.camera.initialized = true;
 }
 
 function toScreen(wx, wy) {
@@ -1150,8 +1173,10 @@ function unitDesc(u) {
 
 /* ==================== 建造/造兵/部署 ==================== */
 async function doBuild(type, gx, gy) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'build', bId: type, x: gx, y: gy });
+  const r = await post('/api/action', { playerId: state.playerId, action: 'build', bId: type, x: gx, y: gy, rev: state.rev });
+  if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '建造失败'); return; }
+  adoptRev(r);
   const def = cfgBuildings()[type];
   state.buildings.push({ id: `local_${Date.now()}`, type, x: gx, y: gy, hp: def.hp, maxHp: def.hp, side: 'player' });
   state.base.silver = r.base.silver;
@@ -1161,8 +1186,10 @@ async function doBuild(type, gx, gy) {
 }
 
 async function doTrain(type) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'train', uId: type });
+  const r = await post('/api/action', { playerId: state.playerId, action: 'train', uId: type, rev: state.rev });
+  if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '无法募兵'); return; }
+  adoptRev(r);
   const def = cfgUnits()[type];
   const camp = state.buildings.find((b) => b.type === 'camp');
   const bx = camp ? camp.x + 0.5 : homePos().x;
@@ -1183,8 +1210,10 @@ async function doTrain(type) {
 }
 
 async function doDeploy(gId) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'deployHero', gId });
+  const r = await post('/api/action', { playerId: state.playerId, action: 'deployHero', gId, rev: state.rev });
+  if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '无法请出武将'); return; }
+  adoptRev(r);
   const g = state.generals.find((x) => x.id === gId);
   const camp = state.buildings.find((b) => b.type === 'camp');
   const u = {
@@ -1207,8 +1236,10 @@ async function doDemolish() {
   if (!ui.selectedBuilding) { toast('请先选中要拆除的建筑'); return; }
   const b = ui.selectedBuilding;
   if (b.type === 'camp') { toast('大营不可拆除'); return; }
-  const r = await post('/api/action', { playerId: state.playerId, action: 'demolish', bId: b.id });
+  const r = await post('/api/action', { playerId: state.playerId, action: 'demolish', bId: b.id, rev: state.rev });
+  if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '拆除失败'); return; }
+  adoptRev(r);
   state.buildings = state.buildings.filter((x) => x.id !== b.id);
   state.base.silver = r.base.silver;
   ui.selectedBuilding = null;
@@ -1217,8 +1248,10 @@ async function doDemolish() {
 }
 
 async function doRecruit() {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'recruit' });
+  const r = await post('/api/action', { playerId: state.playerId, action: 'recruit', rev: state.rev });
+  if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '招募失败'); return; }
+  adoptRev(r);
   state.base.silver = r.base.silver;
   state.generals.push(r.general);
   toast(`${r.general.name}（${r.general.tier}）愿效犬马之劳！`, 6000);
@@ -1226,7 +1259,7 @@ async function doRecruit() {
 }
 
 function syncNow() {
-  if (!state.playerId || !state.base || !state.config) return;
+  if (!state.playerId || !state.base || !state.config) return Promise.resolve();
   const base = {
     silver: state.base.silver,
     foodUsed: getFoodUsed(),
@@ -1238,9 +1271,13 @@ function syncNow() {
     })),
     provinces: state.provinces,
     enemyHp: Object.fromEntries(state.camps.map((c) => [c.provinceId, Math.max(1, Math.floor(c.hp))])),
+    fallen: state.fallen || [],
   };
-  post('/api/action', { playerId: state.playerId, action: 'sync', base }).then((r) => {
-    if (!r.ok) toast('军情归档失败：' + (r.error || '未知'));
+  return post('/api/action', { playerId: state.playerId, action: 'sync', base, rev: state.rev }).then((r) => {
+    if (onStale(r)) return r;
+    if (r.ok) adoptRev(r);
+    else toast('军情归档失败：' + (r.error || '未知'));
+    return r;
   });
 }
 
