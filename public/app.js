@@ -50,20 +50,33 @@ const ui = {
   mouseX: 0,
   mouseY: 0,
   syncTimer: null,
-  heroRevive: [],      // [{unit, reviveT}]
 };
 
 /* ==================== 存档版本（P1 乐观锁） ==================== */
 function adoptRev(r) {
   if (r && Number.isFinite(Number(r.rev))) state.rev = Number(r.rev);
 }
+let staleShownAt = 0;
 function onStale(r) {
   if (r && r.code === 'STALE') {
-    toast('存档已在别处更新，正在同步…');
+    // 写请求已串行化，正常不会再撞车；真撞上就静默重载，20 秒内最多提示一次
+    const now = Date.now();
+    if (now - staleShownAt > 20000) { toast('刚同步过存档，正在刷新…'); staleShownAt = now; }
     loadState();
     return true;
   }
   return false;
+}
+
+/* 所有写请求排成一队：同一时刻只有一个在飞，且用最新的 rev，避免互相踩 */
+let writeChain = Promise.resolve();
+function enqueueWrite(fn) {
+  const p = writeChain.then(fn, fn);
+  writeChain = p.catch(() => {});
+  return p;
+}
+function act(body) {
+  return enqueueWrite(() => post('/api/action', { playerId: state.playerId, rev: state.rev, ...body }));
 }
 
 /* ==================== 配置 ==================== */
@@ -100,14 +113,93 @@ async function loadState() {
   state.battles = s.battles;
   state.provinces = s.player.provinces;
   state.victory = s.victory;
+  state.fallen = Array.isArray(s.base && s.base.fallen) ? s.base.fallen.map(Number) : (state.fallen || []);
   rebuildWorld();
   renderUI();
 }
+
+/* ==================== 音效（Web Audio 合成，无需音频文件） ==================== */
+let AC = null;
+let lastHitSfx = 0;
+function ensureAudio() {
+  if (AC) return AC;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try { AC = new Ctx(); } catch (e) { AC = null; }
+  return AC;
+}
+function beep(freq, dur, type = 'sine', vol = 0.05, delay = 0, slideTo = 0) {
+  const ac = ensureAudio();
+  if (!ac) return;
+  if (ac.state === 'suspended') ac.resume();
+  const t0 = ac.currentTime + delay;
+  const o = ac.createOscillator();
+  const g = ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g);
+  g.connect(ac.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.02);
+}
+function sfx(kind) {
+  try {
+  switch (kind) {
+    case 'enter': beep(392, 0.12, 'triangle', 0.06); beep(523, 0.18, 'triangle', 0.06, 0.1); break;
+    case 'click': beep(660, 0.05, 'square', 0.03); break;
+    case 'build': beep(180, 0.16, 'square', 0.05); beep(240, 0.12, 'square', 0.045, 0.12); break;
+    case 'train': beep(440, 0.1, 'triangle', 0.05); beep(560, 0.1, 'triangle', 0.045, 0.09); break;
+    case 'coin': beep(1180, 0.07, 'sine', 0.05); beep(1560, 0.1, 'sine', 0.04, 0.07); break;
+    case 'hit': {
+      const now = performance.now();
+      if (now - lastHitSfx < 120) return;
+      lastHitSfx = now;
+      beep(120 + Math.random() * 40, 0.05, 'sawtooth', 0.035);
+      break;
+    }
+    case 'death': beep(220, 0.3, 'sawtooth', 0.05, 0, 70); break;
+    case 'conquer':
+      beep(523, 0.12, 'triangle', 0.06);
+      beep(659, 0.12, 'triangle', 0.06, 0.12);
+      beep(784, 0.2, 'triangle', 0.07, 0.24);
+      break;
+    case 'win':
+      beep(523, 0.15, 'triangle', 0.06); beep(659, 0.15, 'triangle', 0.06, 0.15);
+      beep(784, 0.15, 'triangle', 0.07, 0.3); beep(1046, 0.35, 'triangle', 0.08, 0.45);
+      break;
+  }
+  } catch (e) { /* 没有声卡或浏览器禁播放时静默跳过，绝不打断游戏 */ }
+}
+document.addEventListener('pointerdown', () => { ensureAudio(); }, { once: true });
 
 /* ==================== 世界构建 ==================== */
 function homePos() {
   const home = state.config.PROVINCES.find((p) => p.home);
   return { x: home.camp.x, y: home.camp.y };
+}
+
+function spawnAroundCamp(idx) {
+  const camp = state.buildings.find((b) => b.type === 'camp');
+  if (!camp) return homePos();
+  const size = (cfgBuildings().camp && cfgBuildings().camp.size) || 3;
+  if (obstacleGrid === null) obstacleGrid = buildObstacleGrid();
+  const { MAP_W, MAP_H } = state.config;
+  const cx = camp.x + size / 2, cy = camp.y + size / 2;
+  // 从大营外圈向外找空地：营地本身是障碍，单位绝不放在营里（否则出不来）
+  for (let r = size / 2 + 1.2; r < size / 2 + 8; r += 0.9) {
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2 + idx * 0.7;
+      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      const gx = Math.floor(x), gy = Math.floor(y);
+      if (gx < 0 || gy < 0 || gx >= MAP_W || gy >= MAP_H) continue;
+      if (obstacleGrid[gy * MAP_W + gx]) continue;
+      return { x, y };
+    }
+  }
+  return { x: cx, y: cy + size / 2 + 1.2 };
 }
 
 function rebuildWorld() {
@@ -120,17 +212,18 @@ function rebuildWorld() {
     return { ...b, maxHp: def ? def.hp : 100, side: 'player' };
   });
 
-  // 玩家单位：位置放回大营旁
-  const camp = state.buildings.find((b) => b.type === 'camp');
-  const bx = camp ? camp.x + 1.2 : home.x;
-  const by = camp ? camp.y + 1.2 : home.y;
-  state.units = (state.base.units || []).map((u, i) => {
+  // 玩家单位：放到大营外圈的空地（营里是障碍，放里面就出不来）
+  rebuildCamps();
+  obstacleGrid = buildObstacleGrid();
+  state.units = (state.base.units || [])
+    .filter((u) => u.type !== 'hero' || !(state.fallen || []).includes(Number(u.heroId)))
+    .map((u, i) => {
     const def = cfgU[u.type];
-    const angle = (i * 2.39996) % (Math.PI * 2);
+    const spot = spawnAroundCamp(i);
     return {
       ...u,
-      maxHp: u.type === 'hero' ? state.config.HERO_UNIT.hp : def ? def.hp : 100,
-      atk: u.type === 'hero' ? state.config.HERO_UNIT.atk : def ? def.atk : 0,
+      maxHp: u.type === 'hero' ? (Number(u.maxHp) || u.hp || state.config.HERO_UNIT.hp) : def ? def.hp : 100,
+      atk: u.type === 'hero' ? (Number(u.atk) || state.config.HERO_UNIT.atk) : def ? def.atk : 0,
       range: u.type === 'hero' ? state.config.HERO_UNIT.range : def ? def.range : 0,
       speed: u.type === 'hero' ? state.config.HERO_UNIT.speed : def ? def.speed : 1,
       food: u.type === 'hero' ? state.config.HERO_UNIT.food : def ? def.food : 0,
@@ -138,8 +231,8 @@ function rebuildWorld() {
       strongMul: def ? def.strongMul || 1 : 1,
       vsBuilding: def ? def.vsBuilding || 1 : state.config.HERO_UNIT.vsBuilding,
       miner: !!(def && def.miner),
-      x: bx + Math.cos(angle) * 2,
-      y: by + Math.sin(angle) * 2,
+      x: spot.x,
+      y: spot.y,
       side: 'player',
       cd: 0,
       target: null,
@@ -147,13 +240,11 @@ function rebuildWorld() {
       path: null,
       pathIdx: 0,
       dead: false,
-      mine: null,
-      mineState: 'toMine',
+      mineKey: null,
+      minePhase: 'go',
       mineTimer: 0,
     };
   });
-
-  rebuildCamps();
 }
 
 function rebuildCamps() {
@@ -179,7 +270,7 @@ function rebuildCamps() {
     for (let i = 0; i < nTower; i++) {
       camp.towers.push({
         id: `t_${p.id}_${i}`, type: 'tower', x: p.camp.x + offsets[i][0], y: p.camp.y + offsets[i][1],
-        hp: 800, maxHp: 800, side: 'enemy', campId: p.id, cd: 0, atk: 38, range: 6,
+        hp: 800, maxHp: 800, side: 'enemy', campId: p.id, cd: 0, atk: 48, range: 6,
       });
     }
     const spear = Math.max(1, Math.ceil(p.garrison / 550));
@@ -222,10 +313,12 @@ function buildObstacleGrid() {
   return grid;
 }
 
+const SQRT2 = 1.4142135623730951;
+
 function findPath(sx, sy, tx, ty) {
   const { MAP_W, MAP_H } = state.config;
   if (obstacleGrid === null) obstacleGrid = buildObstacleGrid();
-  let sx0 = Math.floor(sx), sy0 = Math.floor(sy);
+  const sx0 = Math.floor(sx), sy0 = Math.floor(sy);
   let tx0 = Math.floor(tx), ty0 = Math.floor(ty);
   if (tx0 < 0 || ty0 < 0 || tx0 >= MAP_W || ty0 >= MAP_H) return null;
   if (obstacleGrid[ty0 * MAP_W + tx0]) {
@@ -234,37 +327,85 @@ function findPath(sx, sy, tx, ty) {
     tx0 = found.x; ty0 = found.y;
   }
   if (sx0 === tx0 && sy0 === ty0) return [];
-  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-  const prev = new Int32Array(MAP_W * MAP_H).fill(-2);
-  const distArr = new Int32Array(MAP_W * MAP_H).fill(999999);
-  const q = new Int32Array(MAP_W * MAP_H);
-  let head = 0, tail = 0;
-  const start = sy0 * MAP_W + sx0;
-  q[tail++] = start;
-  distArr[start] = 0;
+
+  const N = MAP_W * MAP_H;
+  const distArr = new Float64Array(N).fill(Infinity);
+  const prev = new Int32Array(N).fill(-2);
+  const startIdx = sy0 * MAP_W + sx0;
   const target = ty0 * MAP_W + tx0;
-  let foundTarget = false, guard = 0;
-  while (head < tail && guard++ < 15000) {
-    const cur = q[head++];
-    if (cur === target) { foundTarget = true; break; }
+  distArr[startIdx] = 0;
+
+  // 小根堆（八方向带权，等权 BFS 会把斜走算便宜，路径会贴墙角）
+  const heap = [[0, startIdx]];
+  const push = (d, n) => {
+    heap.push([d, n]);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p][0] <= heap[i][0]) break;
+      const t = heap[p]; heap[p] = heap[i]; heap[i] = t;
+      i = p;
+    }
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let i = 0;
+      while (true) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+        if (m === i) break;
+        const t = heap[m]; heap[m] = heap[i]; heap[i] = t;
+        i = m;
+      }
+    }
+    return top;
+  };
+
+  const dirs = [
+    [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+    [1, 1, SQRT2], [1, -1, SQRT2], [-1, 1, SQRT2], [-1, -1, SQRT2],
+  ];
+  let guard = 0;
+  while (heap.length && guard++ < N * 8) {
+    const [d0, cur] = pop();
+    if (d0 > distArr[cur]) continue;
+    if (cur === target) break;
     const cx = cur % MAP_W, cy = Math.floor(cur / MAP_W);
-    for (const [dx, dy] of dirs) {
+    for (const [dx, dy, cost] of dirs) {
       const nx = cx + dx, ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
       const ni = ny * MAP_W + nx;
       if (obstacleGrid[ni]) continue;
-      if (distArr[ni] > distArr[cur] + 1) {
-        distArr[ni] = distArr[cur] + 1;
+      if (dx && dy) {
+        // 斜走不许从两堵墙的夹缝里钻过去
+        if (obstacleGrid[cy * MAP_W + nx] || obstacleGrid[ny * MAP_W + cx]) continue;
+      }
+      const nd = d0 + cost;
+      if (nd < distArr[ni]) {
+        distArr[ni] = nd;
         prev[ni] = cur;
-        q[tail++] = ni;
+        push(nd, ni);
       }
     }
   }
-  if (!foundTarget) return null;
+  if (!Number.isFinite(distArr[target])) return null;
+
   const path = [];
-  let cur = target;
-  while (cur !== start && cur >= 0) {
-    path.push({ x: cur % MAP_W, y: Math.floor(cur / MAP_W) });
+  let cur = target, child = -1;
+  while (cur !== startIdx && cur >= 0) {
+    const gx = cur % MAP_W, gy = Math.floor(cur / MAP_W);
+    let diag = false;
+    if (child >= 0) {
+      const cx0 = child % MAP_W, cy0 = Math.floor(child / MAP_W);
+      diag = Math.abs(cx0 - gx) === 1 && Math.abs(cy0 - gy) === 1;
+    }
+    path.push({ x: gx, y: gy, diag });
+    child = cur;
     cur = prev[cur];
     if (cur === -2) break;
   }
@@ -320,13 +461,13 @@ function enemyTargetsFor(unit, maxRange) {
     for (const g of c.guards) {
       if (g.hp <= 0) continue;
       const d = dist(unit.x, unit.y, g.x, g.y);
-      if (d <= maxRange + 0.5) list.push({ ...g, dist: d });
+      if (d <= maxRange + 0.5) list.push(Object.assign(g, { dist: d }));
     }
     const dC = dist(unit.x, unit.y, c.x, c.y);
-    if (dC <= maxRange + 2) list.push({ id: `camp_${c.provinceId}`, camp: c, isBuilding: true, hp: c.hp, maxHp: c.maxHp, x: c.x, y: c.y, type: 'camp', dist: dC });
+    if (dC <= maxRange + 2) list.push(Object.assign(c, { isBuilding: true, isCamp: true, id: `camp_${c.provinceId}`, type: 'camp', dist: dC }));
     for (const t of c.towers) {
       const dT = dist(unit.x, unit.y, t.x, t.y);
-      if (dT <= maxRange + 1) list.push({ ...t, isBuilding: true, dist: dT });
+      if (dT <= maxRange + 1) list.push(Object.assign(t, { isBuilding: true, tower: true, dist: dT }));
     }
   }
   return list.sort((a, b) => a.dist - b.dist);
@@ -338,9 +479,10 @@ function attackTarget(attacker, target) {
   const dmg = damageOf(attacker, target);
   target.hp = Math.max(0, target.hp - dmg);
   addParticle(target.x, target.y, dmg > 20 ? '#ff7043' : '#ffd54f');
+  sfx('hit');
   if (target.hp <= 0) {
-    if (target.camp) {
-      conquerCamp(target.camp);
+    if (target.isCamp) {
+      conquerCamp(target);
     } else if (target.isBuilding || target.tower) {
       if (target.tower) {
         const camp = state.camps.find((c) => c.provinceId === target.campId);
@@ -360,10 +502,17 @@ function attackTarget(attacker, target) {
 
 function killPlayerUnit(unit) {
   if (unit.type === 'hero') {
-    unit.hp = 1;
+    // P3：武将阵亡不可复活，直接进阵亡名单并立刻归档
+    const hid = Number(unit.heroId);
+    if (hid && !(state.fallen || []).includes(hid)) {
+      state.fallen = state.fallen || [];
+      state.fallen.push(hid);
+    }
     unit.dead = true;
-    unit.reviveT = 20;
-    ui.heroRevive.push(unit);
+    state.units = state.units.filter((u) => u.id !== unit.id);
+    sfx('death');
+    toast(`${unit.heroName || '武将'}阵亡！此将不能再上阵`, 4000);
+    if (state.playerId) syncNow();
   } else {
     unit.dead = true;
     state.units = state.units.filter((u) => u.id !== unit.id);
@@ -372,19 +521,23 @@ function killPlayerUnit(unit) {
 }
 
 async function conquerCamp(camp) {
+  if (camp.conquering) return; // 15 个英雄同时把血打空会重复触发，只认第一次
+  camp.conquering = true;
   camp.hp = 1; // 不能给 0：sync 只允许存到 1，清零必须由服务端 conquer 完成
   camp.active = false;
   await syncNow(); // 先把“敌营已破”落库
-  const r = await post('/api/action', { playerId: state.playerId, action: 'conquer', provinceId: camp.provinceId, rev: state.rev });
+  const r = await act({ action: 'conquer', provinceId: camp.provinceId });
   if (onStale(r)) return;
-  if (!r.ok) { toast(r.error || '占领失败'); loadState(); return; }
+  if (!r.ok) { camp.conquering = false; toast(r.error || '占领失败'); loadState(); return; }
   adoptRev(r);
   state.base.silver = r.base.silver;
   state.provinces.push(camp.provinceId);
   state.camps = state.camps.filter((c) => c.provinceId !== camp.provinceId);
+  sfx('conquer');
   toast(`捷报！攻克${camp.p.name}，州郡归心，缴获银两 ${r.reward}`, 6000);
   if (state.provinces.length >= state.config.PROVINCES.length) {
     state.victory = true;
+    sfx('win');
     toast('天下归一！主公一统十三州！', 10000);
   }
   for (const c of state.camps) {
@@ -408,7 +561,7 @@ function startLoop() {
   loopStarted = true;
   lastTs = performance.now();
   requestAnimationFrame(frame);
-  ui.syncTimer = setInterval(() => syncNow(), 15000);
+  ui.syncTimer = setInterval(() => syncNow(), 60000);
 }
 
 function frame(ts) {
@@ -428,8 +581,6 @@ function update(dt) {
   updateTowers(dt);
   updateProjectiles(dt);
   updateParticles(dt);
-  updateHeroRevive(dt);
-  if (elapsed > 30) { elapsed = 0; syncNow(); }
 }
 
 function updatePlayerUnits(dt) {
@@ -484,78 +635,143 @@ function updatePlayerUnits(dt) {
 function stepPath(u, dt) {
   if (!u.path || u.path.length === 0) { u.order = null; return; }
   const wp = u.path[u.pathIdx];
-  if (!wp) { u.order = null; return; }
+  if (!wp) { u.path = null; u.pathIdx = 0; u.order = null; return; }
   const dx = wp.x + 0.5 - u.x, dy = wp.y + 0.5 - u.y;
   const d = Math.hypot(dx, dy);
-  const sp = (u.speed || 1) * dt * 1.4;
+  const sp = (u.speed || 1) * dt * 1.4 * (wp.diag ? 0.7071 : 1);
   if (d <= sp) {
     u.x = wp.x + 0.5; u.y = wp.y + 0.5;
     u.pathIdx++;
-    if (u.pathIdx >= u.path.length) u.order = null;
+    if (u.pathIdx >= u.path.length) { u.path = null; u.pathIdx = 0; u.order = null; }
   } else {
     u.x += (dx / d) * sp;
     u.y += (dy / d) * sp;
   }
 }
 
-/* ---- 矿车 ---- */
-function updateMiner(u, dt) {
-  const camp = state.buildings.find((b) => b.type === 'camp');
-  const mines = state.buildings.filter((b) => b.type === 'mine');
-  const home = camp ? { x: camp.x + 1, y: camp.y + 1 } : homePos();
-  switch (u.mineState) {
-    case 'toMine': {
-      if (!mines.length) return;
-      if (!u.mine || !mines.some((m) => m.id === u.mine.id)) {
-        let best = null, bestD = 1e9;
-        for (const m of mines) {
-          const d = dist(u.x, u.y, m.x + 1, m.y + 1);
-          if (d < bestD) { bestD = d; best = m; }
-        }
-        u.mine = best;
-      }
-      const mx = u.mine.x + 1, my = u.mine.y + 1;
-      if (dist(u.x, u.y, mx, my) > 1.6) {
-        moveTo(u, mx, my);
-      } else {
-        u.mineState = 'mining';
-        u.mineTimer = 3;
-      }
-      break;
-    }
-    case 'mining':
-      u.mineTimer -= dt;
-      if (u.mineTimer <= 0) { u.mineState = 'toBase'; }
-      break;
-    case 'toBase': {
-      if (dist(u.x, u.y, home.x, home.y) > 1.6) {
-        moveTo(u, home.x, home.y);
-      } else {
-        u.mineState = 'unload';
-        u.mineTimer = 1;
-      }
-      break;
-    }
-    case 'unload':
-      u.mineTimer -= dt;
-      if (u.mineTimer <= 0) {
-        post('/api/action', { playerId: state.playerId, action: 'mine', amount: 50, rev: state.rev }).then((r) => {
-          if (onStale(r)) return;
-          if (r.ok) {
-            adoptRev(r);
-            state.base.silver = r.base.silver;
-            renderResources();
-          }
-        });
-        u.mineState = 'toMine';
-        u.mine = null;
-      }
-      break;
+/* ---- 辎重车：自己找最近的银矿，拉一趟回来交 30 银 ---- */
+const WAGON_TRIP_SILVER = 30; // 与后端 mine 接口一致
+
+function mineSlotsUsed(key, self) {
+  let n = 0;
+  for (const v of state.units) {
+    if (v === self || v.dead || !v.miner) continue;
+    if (v.mineKey === key && (v.minePhase === 'go' || v.minePhase === 'mining')) n++;
   }
+  return n;
+}
+
+function pickMineTarget(u) {
+  const mines = (state.config && state.config.MINES) || [];
+  if (!mines.length) return null;
+  if (u.mineKey) {
+    const keep = mines.find((m) => `${m.x},${m.y}` === u.mineKey);
+    if (keep && mineSlotsUsed(u.mineKey, u) < 2) return keep;
+    u.mineKey = null;
+    u.path = null;
+  }
+  let best = null, bestD = Infinity;
+  for (const m of mines) {
+    const key = `${m.x},${m.y}`;
+    if (mineSlotsUsed(key, u) >= 2) continue; // 每座矿最多 2 辆，多的去别处
+    const d = dist(u.x, u.y, m.x + 0.5, m.y + 0.5);
+    if (d < bestD) { bestD = d; best = m; }
+  }
+  if (best) u.mineKey = `${best.x},${best.y}`;
+  return best;
+}
+
+function wagonHome() {
+  const camp = state.buildings.find((b) => b.type === 'camp');
+  if (!camp) return homePos();
+  const size = (cfgBuildings().camp && cfgBuildings().camp.size) || 3;
+  if (obstacleGrid === null) obstacleGrid = buildObstacleGrid();
+  const { MAP_W } = state.config;
+  // 大营四周外侧找一个空地当卸货点，不再把卸货点放在营里（营里进不去）
+  const cands = [
+    { x: camp.x + size / 2, y: camp.y + size + 0.6 },
+    { x: camp.x + size + 0.6, y: camp.y + size / 2 },
+    { x: camp.x - 0.6, y: camp.y + size / 2 },
+    { x: camp.x + size / 2, y: camp.y - 0.6 },
+  ];
+  for (const c of cands) {
+    const gx = Math.floor(c.x), gy = Math.floor(c.y);
+    if (gx >= 0 && gy >= 0 && gx < MAP_W && !obstacleGrid[gy * MAP_W + gx]) return c;
+  }
+  return cands[0];
+}
+
+function updateMiner(u, dt) {
+  if (u.minePhase === 'mining') {
+    u.mineTimer -= dt;
+    if (u.mineTimer <= 0) { u.minePhase = 'back'; u.order = null; u.path = null; }
+    return;
+  }
+  if (u.minePhase === 'rest') {
+    u.mineTimer -= dt;
+    if (u.mineTimer <= 0) { u.minePhase = 'go'; u.mineKey = null; u.path = null; }
+    return;
+  }
+
+  const home = wagonHome();
+
+  if (u.minePhase === 'unload') {
+    u.minePhase = 'rest';
+    u.mineTimer = 1; // 每趟结束停 1 秒，当作刹车
+    act({ action: 'mine' }).then((r) => {
+      if (onStale(r)) return;
+      if (r.ok) {
+        adoptRev(r);
+        state.base.silver = r.base.silver;
+        renderResources();
+        addParticle(home.x, home.y, '#ffd54f');
+        sfx('coin');
+      }
+    });
+    return;
+  }
+
+  if (u.minePhase === 'back') {
+    if (dist(u.x, u.y, home.x, home.y) <= 2.0) {
+      u.minePhase = 'unload';
+      u.order = null; u.path = null; u.stuckT = 0;
+      return;
+    }
+    if (!u.path || u.path.length === 0 || u.pathIdx >= u.path.length) moveTo(u, home.x, home.y);
+    if (!u.path || u.path.length === 0) {
+      // 找不到路：最多僵 2 秒，然后当作已到家卸货，绝不永生卡住
+      u.stuckT = (u.stuckT || 0) + dt;
+      if (u.stuckT > 2) { u.stuckT = 0; u.minePhase = 'unload'; u.order = null; }
+      return;
+    }
+    u.stuckT = 0;
+    stepPath(u, dt);
+    return;
+  }
+
+  // 'go'：开向矿点
+  const mine = pickMineTarget(u);
+  if (!mine) return;
+  const mx = mine.x + 0.5, my = mine.y + 0.5;
+  if (dist(u.x, u.y, mx, my) <= 1.2) {
+    u.minePhase = 'mining';
+    u.mineTimer = 3;
+    u.order = null; u.path = null; u.stuckT = 0;
+    return;
+  }
+  if (!u.path || u.path.length === 0 || u.pathIdx >= u.path.length) moveTo(u, mx, my);
+  if (!u.path || u.path.length === 0) {
+    // 去不了就换一座矿，2 秒一换
+    u.stuckT = (u.stuckT || 0) + dt;
+    if (u.stuckT > 2) { u.stuckT = 0; u.mineKey = null; u.path = null; }
+    return;
+  }
+  u.stuckT = 0;
+  stepPath(u, dt);
 }
 
 function moveTo(u, tx, ty) {
-  if (!u.path || u.path.length === 0) {
+  if (!u.path || u.path.length === 0 || u.pathIdx >= u.path.length) {
     obstacleGrid = buildObstacleGrid();
     u.path = findPath(u.x, u.y, tx, ty);
     u.pathIdx = 0;
@@ -675,23 +891,6 @@ function updateParticles(dt) {
     p.t -= dt;
     p.y += p.vy * dt;
     return p.t > 0;
-  });
-}
-
-function updateHeroRevive(dt) {
-  if (!ui.heroRevive.length) return;
-  ui.heroRevive = ui.heroRevive.filter((u) => {
-    u.reviveT -= dt;
-    if (u.reviveT <= 0) {
-      const camp = state.buildings.find((b) => b.type === 'camp');
-      u.hp = u.maxHp;
-      u.dead = false;
-      u.x = camp ? camp.x + 1 : homePos().x;
-      u.y = camp ? camp.y + 1 : homePos().y;
-      toast(`${u.heroName || '武将'}重整旗鼓，再上沙场`, 3000);
-      return false;
-    }
-    return true;
   });
 }
 
@@ -874,19 +1073,42 @@ function renderBuildings() {
   }
 }
 
+const UNIT_LOOK = {
+  spear:    ['#4a6a7a', '#9fc3d4', false],
+  archer:   ['#3f6b3a', '#a9d18e', true],
+  cavalry:  ['#7a3b2e', '#e0a080', false],
+  wagon:    ['#6b5a2a', '#d6c46a', false],
+  ram:      ['#4a4a4a', '#b8b8b8', false],
+  catapult: ['#5a4a6a', '#b9a7c9', true],
+  hero:     ['#2e6b8a', '#ffd54f', false],
+};
 function renderUnits() {
   const cfgU = cfgUnits();
   for (const u of state.units) {
     if (u.dead) continue;
     const s = toScreen(u.x, u.y);
     const r = Math.max(5, 0.5 * CELL * ui.camera.zoom);
-    ctx.fillStyle = u.type === 'hero' ? '#2e6b8a' : '#3f6b3a';
+    const look = UNIT_LOOK[u.type] || UNIT_LOOK.spear;
+    ctx.fillStyle = look[0];
     ctx.beginPath();
     ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = u.type === 'hero' ? '#ffd54f' : '#8a8a3a';
+    ctx.strokeStyle = look[1];
     ctx.lineWidth = 1.5;
     ctx.stroke();
+    // 色环：一眼分清兵种（枪青 / 弓绿 / 骑红 / 辎黄 / 车灰 / 炮紫）
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r + 2.6, 0, Math.PI * 2);
+    ctx.strokeStyle = look[1];
+    ctx.lineWidth = Math.max(1.2, r * 0.16);
+    ctx.stroke();
+    if (look[2]) {
+      // 远程单位右上角一个小橙点
+      ctx.beginPath();
+      ctx.arc(s.x + r * 0.95, s.y - r * 0.95, Math.max(1.6, r * 0.24), 0, Math.PI * 2);
+      ctx.fillStyle = '#ffb74d';
+      ctx.fill();
+    }
     const icon = u.type === 'hero' ? (u.heroName || '将').slice(0, 1) : (cfgU[u.type] ? cfgU[u.type].icon : '兵');
     ctx.fillStyle = '#fff';
     ctx.font = `bold ${Math.max(8, r * 0.95)}px "Noto Serif SC", serif`;
@@ -915,6 +1137,18 @@ function renderUnits() {
       ctx.beginPath();
       ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
       ctx.fill();
+      const gLook = g.type === 'archer' ? '#c9a227' : '#b06a5a';
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, r + 2.4, 0, Math.PI * 2);
+      ctx.strokeStyle = gLook;
+      ctx.lineWidth = Math.max(1.2, r * 0.16);
+      ctx.stroke();
+      if (g.type === 'archer') {
+        ctx.beginPath();
+        ctx.arc(s.x + r * 0.95, s.y - r * 0.95, Math.max(1.6, r * 0.24), 0, Math.PI * 2);
+        ctx.fillStyle = '#ffb74d';
+        ctx.fill();
+      }
       ctx.fillStyle = '#fff';
       ctx.font = `bold ${Math.max(8, r * 0.9)}px serif`;
       ctx.textAlign = 'center';
@@ -1159,7 +1393,10 @@ function hitEnemyGuard(wx, wy) {
 function hitEnemyCamp(wx, wy) {
   for (const c of state.camps) {
     if (!c.active) continue;
-    if (dist(wx, wy, c.x, c.y) <= 1.6) return { ...c, isBuilding: true, id: `camp_${c.provinceId}`, hp: c.hp };
+    if (dist(wx, wy, c.x, c.y) <= 1.6) {
+      // 必须返回营地本体：副本的 hp 是快照，打空了也扣不到真血条上
+      return Object.assign(c, { isBuilding: true, isCamp: true, id: `camp_${c.provinceId}` });
+    }
   }
   return null;
 }
@@ -1173,20 +1410,21 @@ function unitDesc(u) {
 
 /* ==================== 建造/造兵/部署 ==================== */
 async function doBuild(type, gx, gy) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'build', bId: type, x: gx, y: gy, rev: state.rev });
+  const r = await act({ action: 'build', bId: type, x: gx, y: gy });
   if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '建造失败'); return; }
   adoptRev(r);
   const def = cfgBuildings()[type];
   state.buildings.push({ id: `local_${Date.now()}`, type, x: gx, y: gy, hp: def.hp, maxHp: def.hp, side: 'player' });
   state.base.silver = r.base.silver;
+  sfx('build');
   toast(`${def.name}落成！`);
   ui.placeMode = null;
   renderUI();
 }
 
 async function doTrain(type) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'train', uId: type, rev: state.rev });
+  const r = await act({ action: 'train', uId: type });
   if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '无法募兵'); return; }
   adoptRev(r);
@@ -1205,38 +1443,43 @@ async function doTrain(type) {
   };
   state.units.push(u);
   state.base.silver = r.base.silver;
+  sfx('train');
   toast(`${def.name}入伍！`);
   renderUI();
 }
 
 async function doDeploy(gId) {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'deployHero', gId, rev: state.rev });
+  const r = await act({ action: 'deployHero', gId });
   if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '无法请出武将'); return; }
   adoptRev(r);
   const g = state.generals.find((x) => x.id === gId);
-  const camp = state.buildings.find((b) => b.type === 'camp');
+  obstacleGrid = buildObstacleGrid();
+  const spot = spawnAroundCamp(state.units.length);
   const u = {
     id: `h_${gId}`, type: 'hero', heroId: gId, heroName: g.name,
-    hp: state.config.HERO_UNIT.hp, maxHp: state.config.HERO_UNIT.hp,
-    atk: state.config.HERO_UNIT.atk, range: state.config.HERO_UNIT.range,
+    hp: 400 + Math.round((Number(g.defense) || 70) * 4),
+    maxHp: 400 + Math.round((Number(g.defense) || 70) * 4),
+    atk: Math.round((Number(g.attack) || 70) * 0.75),
+    range: state.config.HERO_UNIT.range,
     speed: state.config.HERO_UNIT.speed, food: state.config.HERO_UNIT.food,
     vs: [], strongMul: 1, vsBuilding: state.config.HERO_UNIT.vsBuilding,
     side: 'player',
-    x: camp ? camp.x + 1 : homePos().x, y: camp ? camp.y + 1 : homePos().y,
+    x: spot.x, y: spot.y,
     cd: 0, target: null, order: null, path: null, pathIdx: 0, dead: false,
   };
   state.units.push(u);
   state.base.silver = r.base.silver;
-  toast(`${g.name}提刀上马，随军出征！`);
-  renderUI();
+  sfx('train');
+  toast(`${g.name}提刀上马，随军出征！攻${u.atk} 血${u.maxHp}`, 3000);
+  loadState();
 }
 
 async function doDemolish() {
   if (!ui.selectedBuilding) { toast('请先选中要拆除的建筑'); return; }
   const b = ui.selectedBuilding;
   if (b.type === 'camp') { toast('大营不可拆除'); return; }
-  const r = await post('/api/action', { playerId: state.playerId, action: 'demolish', bId: b.id, rev: state.rev });
+  const r = await act({ action: 'demolish', bId: b.id });
   if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '拆除失败'); return; }
   adoptRev(r);
@@ -1248,7 +1491,7 @@ async function doDemolish() {
 }
 
 async function doRecruit() {
-  const r = await post('/api/action', { playerId: state.playerId, action: 'recruit', rev: state.rev });
+  const r = await act({ action: 'recruit' });
   if (onStale(r)) return;
   if (!r.ok) { toast(r.error || '招募失败'); return; }
   adoptRev(r);
@@ -1265,7 +1508,7 @@ function syncNow() {
     foodUsed: getFoodUsed(),
     buildings: state.buildings.map((b) => ({ id: b.id, type: b.type, x: b.x, y: b.y, hp: Math.max(1, Math.floor(b.hp)) })),
     units: state.units.filter((u) => !u.dead).map((u) => ({
-      id: u.id, type: u.type, hp: Math.max(1, Math.floor(u.hp)),
+      id: u.id, type: u.type, hp: Math.max(1, Math.floor(u.hp)), maxHp: Math.floor(u.maxHp || u.hp),
       heroId: u.heroId, heroName: u.heroName,
       atk: u.atk, range: u.range, speed: u.speed,
     })),
@@ -1273,7 +1516,7 @@ function syncNow() {
     enemyHp: Object.fromEntries(state.camps.map((c) => [c.provinceId, Math.max(1, Math.floor(c.hp))])),
     fallen: state.fallen || [],
   };
-  return post('/api/action', { playerId: state.playerId, action: 'sync', base, rev: state.rev }).then((r) => {
+  return act({ action: 'sync', base }).then((r) => {
     if (onStale(r)) return r;
     if (r.ok) adoptRev(r);
     else toast('军情归档失败：' + (r.error || '未知'));
@@ -1364,12 +1607,16 @@ function renderHeroList() {
     return;
   }
   const deployed = new Set(state.units.filter((u) => u.type === 'hero').map((u) => u.heroId));
+  const dead = new Set((state.fallen || []).map(Number));
   for (const g of state.generals) {
     const item = document.createElement('div');
-    item.className = 'hero-item' + (deployed.has(g.id) ? ' deployed' : '');
-    item.innerHTML = `<span class="tier">${g.tier}</span>${g.name}<span class="stat">攻${g.attack}</span>`;
-    item.title = `攻${g.attack} 防${g.defense} 忠${g.loyalty} · 点击部署为英雄单位`;
-    if (!deployed.has(g.id)) {
+    const isDead = dead.has(Number(g.id));
+    item.className = 'hero-item' + (deployed.has(g.id) ? ' deployed' : '') + (isDead ? ' fallen' : '');
+    const stat = isDead ? '已阵亡' : deployed.has(g.id) ? '出战中' : `攻${g.attack}`;
+    item.innerHTML = `<span class="tier">${g.tier}</span>${g.name}<span class="stat">${stat}</span>`;
+    item.title = isDead ? '此将已阵亡，不能再上阵'
+      : `攻${g.attack} 防${g.defense} 忠${g.loyalty} · 点击部署（出战攻${Math.round(g.attack*0.75)} 血${400+Math.round(g.defense*4)}）`;
+    if (!deployed.has(g.id) && !isDead) {
       item.onclick = () => doDeploy(g.id);
     }
     wrap.appendChild(item);
@@ -1385,19 +1632,6 @@ function toast(msg, ms = 3000) {
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
-}
-
-/* ==================== 排行榜 ==================== */
-async function openLeaderboard() {
-  const r = await fetch('/api/leaderboard').then((x) => x.json());
-  const tbody = $('#lb-table tbody');
-  tbody.innerHTML = '';
-  for (const row of r.list) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${row.rank}</td><td>${row.name}</td><td>${row.provinces}</td><td>${Math.floor(row.silver)}</td>`;
-    tbody.appendChild(tr);
-  }
-  $('#leaderboard-overlay').classList.remove('hidden');
 }
 
 /* ==================== 初始化 ==================== */
@@ -1423,8 +1657,6 @@ function init() {
   $('#player-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') enterGame(); });
   $('#btn-recruit').addEventListener('click', doRecruit);
   $('#btn-demolish').addEventListener('click', doDemolish);
-  $('#btn-leaderboard').addEventListener('click', openLeaderboard);
-  $('#btn-lb-close').addEventListener('click', () => $('#leaderboard-overlay').classList.add('hidden'));
   $('#btn-logout').addEventListener('click', () => {
     localStorage.removeItem('sg_player');
     location.reload();
