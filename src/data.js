@@ -42,10 +42,10 @@ export const PROVINCE_BY_ID = Object.fromEntries(PROVINCES.map((p) => [p.id, p])
 export const BUILDINGS = {
   camp:     { name: '大营',   cost: 0,   hp: 4000, size: 3, foodBonus: 100, require: null,     desc: '一方基业，被毁则前功尽弃', icon: '营' },
   grain:    { name: '军屯',   cost: 200, hp: 900,  size: 2, foodBonus: 50,  require: null,     desc: '广积粮草，粮草上限 +50', icon: '屯' },
-  mine:     { name: '屯田所', cost: 300, hp: 1000, size: 2, foodBonus: 0,   require: 'grain',  desc: '建在银矿旁，辎重车往返采银', icon: '田' },
+  mine:     { name: '屯田所', cost: 300, hp: 1000, size: 2, foodBonus: 50,  require: 'grain',  desc: '积谷屯粮，粮草上限 +50（辎重车已自行寻矿）', icon: '田' },
   barracks: { name: '校场',   cost: 250, hp: 1100, size: 2, foodBonus: 0,   require: null,     desc: '训练枪兵、弓兵、辎重车', icon: '校' },
   stable:   { name: '马厩',   cost: 450, hp: 1300, size: 2, foodBonus: 0,   require: 'barracks', desc: '训练骑兵、冲车、投石车', icon: '厩' },
-  tower:    { name: '箭楼',   cost: 150, hp: 800,  size: 1, foodBonus: 0,   require: 'barracks', desc: '自动御敌', icon: '箭', atk: 38, range: 6 },
+  tower:    { name: '箭楼',   cost: 150, hp: 800,  size: 1, foodBonus: 0,   require: 'barracks', desc: '自动御敌', icon: '箭', atk: 48, range: 6 },
 };
 
 // 兵种
@@ -58,11 +58,11 @@ export const UNITS = {
   cavalry:  { name: '骑兵',   cost: 220, hp: 170, atk: 24, range: 1, speed: 3.1, food: 2, vs: ['archer'],  strongMul: 2,    vsBuilding: 0.7, icon: '骑' },
   ram:      { name: '冲车',   cost: 320, hp: 520, atk: 36, range: 1, speed: 1.0, food: 2, vs: [],          strongMul: 1,    vsBuilding: 3,   icon: '冲' },
   catapult: { name: '投石车', cost: 280, hp: 170, atk: 42, range: 7, speed: 0.9, food: 2, vs: [],          strongMul: 1,    vsBuilding: 2,   icon: '投' },
-  wagon:    { name: '辎重车', cost: 160, hp: 300, atk: 0,  range: 0, speed: 1.5, food: 0, vs: [],          strongMul: 1,    vsBuilding: 0.1, icon: '辎', miner: true },
+  wagon:    { name: '辎重车', cost: 200, hp: 300, atk: 0,  range: 0, speed: 1.5, food: 1, vs: [],          strongMul: 1,    vsBuilding: 0.1, icon: '辎', miner: true },
 };
 
 // 英雄（武将）单位基础数值：由武将卡生成
-export const HERO_UNIT = { hp: 650, atk: 55, range: 2, speed: 2.2, food: 5, vsBuilding: 1.5 };
+export const HERO_UNIT = { hp: 650, atk: 55, range: 2, speed: 2.2, food: 5, vsBuilding: 0.4 };
 
 // 武将卡池（保留抽卡系统）
 export const GENERAL_POOL = [
