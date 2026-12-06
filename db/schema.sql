@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS players (
   capital      TEXT    NOT NULL DEFAULT '许昌',      -- 初始治所
   provinces    TEXT    NOT NULL DEFAULT '["yuzhou"]',-- 已占领州（JSON 数组）
   base         TEXT    NOT NULL DEFAULT '',          -- 基地存档 JSON（RTS 版核心）
+  base_backup  TEXT,                                 -- 重置前留下的旧档（P1）
+  rev          INTEGER NOT NULL DEFAULT 0,           -- 存档版本号（乐观锁，P1）
   last_updated INTEGER NOT NULL,                     -- 上次结算时间（ms）
   created_at   INTEGER NOT NULL                      -- 创建时间（ms）
 );

@@ -42,6 +42,7 @@ export function createBase(vars = {}) {
     units,
     provinces,
     enemyHp,
+    fallen: [], // 本局已阵亡的武将 id（不可复活）
     lastUpdated: Date.now(),
     version: 2,
   };
@@ -142,6 +143,7 @@ export function normalizeBase(raw) {
     units: Array.isArray(b.units) ? b.units.filter((x) => x && x.type) : [],
     provinces: Array.isArray(b.provinces) ? b.provinces.filter((id) => PROVINCE_BY_ID[id]) : [],
     enemyHp: b.enemyHp && typeof b.enemyHp === 'object' ? b.enemyHp : {},
+    fallen: Array.isArray(b.fallen) ? b.fallen.map(Number).filter((n) => Number.isFinite(n)) : [],
     lastUpdated: Number(b.lastUpdated) || Date.now(),
     version: 2,
   };
