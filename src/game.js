@@ -1,36 +1,102 @@
 /**
- * 三国霸业 · 纯游戏逻辑（不依赖运行时，可单测）
+ * 三国霸业 · 即时战略版 —— 纯游戏逻辑（不依赖运行时，可单测）
+ * 基地初始化 / 敌营折算 / 离线产出 / 状态序列化校验
  */
-import { PROVINCES, GENERAL_POOL } from './data.js';
+import { PROVINCES, PROVINCE_BY_ID, BUILDINGS, UNITS, GENERAL_POOL } from './data.js';
 
-export const PROVINCE_BY_ID = Object.fromEntries(PROVINCES.map((p) => [p.id, p]));
-
-const TIER_WEIGHTS = { SSR: 0.05, SR: 0.25, R: 0.7 };
+// ==================== 初始化 ====================
 
 /**
- * 随机抽一名武将（按稀有度权重）
+ * 生成新玩家的基地存档（base JSON）
+ * @param vars wrangler [vars]
  */
-export function rollGeneral(rand = Math.random) {
-  const r = rand();
-  let tier = 'R';
-  if (r < TIER_WEIGHTS.SSR) tier = 'SSR';
-  else if (r < TIER_WEIGHTS.SSR + TIER_WEIGHTS.SR) tier = 'SR';
-  const pool = GENERAL_POOL.filter((g) => g.tier === tier);
-  const g = pool[Math.floor(rand() * pool.length)];
-  return { ...g };
+export function createBase(vars = {}) {
+  const camp = BUILDINGS.camp;
+  const home = PROVINCES.find((p) => p.home);
+  const cx = home.camp.x, cy = home.camp.y;
+  const size = camp.size;
+  const bId = (t, x, y) => ({ id: `${t}_${x}_${y}_${Math.random().toString(36).slice(2, 6)}`, type: t, x, y, hp: maxHp(t) });
+
+  const buildings = [
+    bId('camp', cx - Math.floor(size / 2), cy - Math.floor(size / 2)),
+    bId('grain', cx - 5, cy + 3),
+    bId('barracks', cx + 3, cy - 1),
+  ];
+
+  // 初始辎重车 2 辆（矿车），出生在大营旁
+  const units = [
+    { id: `u_w1`, type: 'wagon', hp: maxHp('wagon') },
+    { id: `u_w2`, type: 'wagon', hp: maxHp('wagon') },
+  ];
+
+  const provinces = [home.id];
+  const enemyHp = {};
+  for (const p of PROVINCES) {
+    if (!p.home && p.garrison > 0) enemyHp[p.id] = p.garrison * 3; // 大营 HP
+  }
+
+  return {
+    silver: Number(vars.BASE_SILVER) || 1500,
+    foodUsed: 0,
+    buildings,
+    units,
+    provinces,
+    enemyHp,
+    lastUpdated: Date.now(),
+    version: 2,
+  };
 }
 
+export function maxHp(type) {
+  const b = BUILDINGS[type];
+  if (b) return b.hp;
+  const u = UNITS[type];
+  if (u) return u.hp;
+  return 100;
+}
+
+export function foodCap(base) {
+  let cap = 0;
+  for (const b of base.buildings) {
+    const def = BUILDINGS[b.type];
+    if (def && def.foodBonus) cap += def.foodBonus;
+  }
+  return cap;
+}
+
+export function foodUsed(base) {
+  let used = 0;
+  for (const u of base.units) {
+    const def = UNITS[u.type];
+    if (def) used += def.food;
+    else used += 5; // 英雄单位占粮 5
+  }
+  return used;
+}
+
+// ==================== 敌营折算 ====================
+
 /**
- * 计算离线/在线期间的生产产出
- * 每州每小时基础产出（来自 wrangler.toml [vars]）+ 州 reward 加成
+ * 由州 garrison 折算敌营守军配置（前端战场实例化用）
+ * 大营 HP 由持久化 enemyHp 决定，这里给守军编制
+ */
+export function enemyGarrison(province) {
+  const g = province.garrison;
+  const towers = Math.max(1, Math.min(4, Math.round(g / 800)));
+  const soldiers = Math.max(2, Math.min(8, Math.round(g / 350)));
+  return { towers, soldiers, spear: Math.ceil(soldiers * 0.6), archer: Math.floor(soldiers * 0.4) };
+}
+
+// ==================== 离线产出 ====================
+
+/**
+ * 离线期间已占州的产出（沿用原公式），12 小时上限
  */
 export function computeProduction(provinceIds, hours, vars = {}) {
   const sBase = Number(vars.SILVER_PER_PROVINCE_PER_HOUR) || 20;
   const gBase = Number(vars.GRAIN_PER_PROVINCE_PER_HOUR) || 15;
   const tBase = Number(vars.TROOPS_PER_PROVINCE_PER_HOUR) || 2;
-  let silver = 0;
-  let grain = 0;
-  let troops = 0;
+  let silver = 0, grain = 0, troops = 0;
   for (const id of provinceIds) {
     const p = PROVINCE_BY_ID[id];
     if (!p) continue;
@@ -46,44 +112,49 @@ export function computeProduction(provinceIds, hours, vars = {}) {
 }
 
 /**
- * 攻城战结算
- * 我方战力 = 兵力 × (1 + 武将攻防/1000) × (0.9 + 士气/1000)
- * 城防战力 = 守军 × 随机浮动，双方再各掷随机波动
+ * 结算离线产出并写回 base；返回结算后的 base
+ * 离线只产银两（粮草由军屯供给、兵力靠在线造兵），保持简单
  */
-export function computeCombat(player, province, generals, rand = Math.random) {
-  const totalAtk = generals.reduce((s, g) => s + g.attack, 0);
-  const totalDef = generals.reduce((s, g) => s + g.defense, 0);
-  const generalFactor = 1 + (totalAtk + totalDef) / 1000;
-  const playerPower = player.troops * generalFactor * (0.9 + player.morale / 1000);
-  const cityPower = province.garrison * (0.85 + rand() * 0.3);
-  const playerRoll = playerPower * (0.85 + rand() * 0.3);
-  const cityRoll = cityPower * (0.85 + rand() * 0.3);
-  const win = playerRoll > cityRoll;
-  const troopsLost = Math.max(1, Math.floor(player.troops * (win ? 0.1 + rand() * 0.15 : 0.3 + rand() * 0.25)));
-  const events = [];
-  if (win) {
-    events.push(`攻克${province.name}，兵锋所指，望风披靡！`);
-  } else {
-    events.push(`攻打${province.name}失利，折损${troopsLost}兵马，鸣金收兵。`);
-  }
-  return { win, troopsLost, events };
+export function settleOffline(base, vars = {}) {
+  const now = Date.now();
+  const capHours = Number(vars.PRODUCTION_HOURS_CAP) || 12;
+  const capMs = capHours * 3600 * 1000;
+  const elapsed = Math.max(0, Math.min(now - (base.lastUpdated || now), capMs));
+  if (elapsed < 1000) return base;
+  const hours = elapsed / 3600000;
+  const prod = computeProduction(base.provinces, hours, vars);
+  base.silver = Math.max(0, base.silver + prod.silver);
+  base.lastUpdated = now;
+  return base;
 }
 
+// ==================== 校验 / 归一化 ====================
+
 /**
- * 战后士气与武将忠诚变化，返回事件
- * 忠诚 < 20 的武将会弃主离去
+ * 对来自前端/数据库的 base 做基本归一化，防止脏数据
  */
-export function applyMoraleAndLoyalty(generals, win) {
-  const events = [];
-  const gone = [];
-  for (const g of generals) {
-    let loyalty = g.loyalty + (win ? 1 : -5);
-    loyalty = Math.max(0, Math.min(100, loyalty));
-    g.loyalty = loyalty;
-    if (loyalty < 20) gone.push(g.name);
-  }
-  for (const name of gone) {
-    events.push(`${name} 因军心涣散，弃主而去……`);
-  }
-  return { events, gone };
+export function normalizeBase(raw) {
+  const b = raw && typeof raw === 'object' ? raw : {};
+  return {
+    silver: Math.max(0, Math.floor(Number(b.silver) || 0)),
+    foodUsed: Math.max(0, Math.floor(Number(b.foodUsed) || 0)),
+    buildings: Array.isArray(b.buildings) ? b.buildings.filter((x) => x && x.type) : [],
+    units: Array.isArray(b.units) ? b.units.filter((x) => x && x.type) : [],
+    provinces: Array.isArray(b.provinces) ? b.provinces.filter((id) => PROVINCE_BY_ID[id]) : [],
+    enemyHp: b.enemyHp && typeof b.enemyHp === 'object' ? b.enemyHp : {},
+    lastUpdated: Number(b.lastUpdated) || Date.now(),
+    version: 2,
+  };
+}
+
+// 导出供抽卡用
+export function rollGeneral(rand = Math.random) {
+  const r = rand();
+  let tier = 'R';
+  const w = { SSR: 0.05, SR: 0.25, R: 0.7 };
+  if (r < w.SSR) tier = 'SSR';
+  else if (r < w.SSR + w.SR) tier = 'SR';
+  const pool = GENERAL_POOL.filter((g) => g.tier === tier);
+  const g = pool[Math.floor(rand() * pool.length)];
+  return { ...g };
 }
