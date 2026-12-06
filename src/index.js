@@ -1,19 +1,21 @@
 /**
- * 三国霸业 · Cloudflare Worker 入口
+ * 三国霸业 · 即时战略版 —— Cloudflare Worker 入口
  * 路由：
- *   /api/register   POST  注册主公（名号已存在则直接登录继续）
- *   /api/state      POST  获取完整游戏状态（自动结算离线产出）
- *   /api/action     POST  执行动作（练兵 / 招募 / 攻城）
- *   /api/leaderboard GET  天下排行榜
+ *   /api/register  POST  注册主公（名号已存在则直接登录继续；旧档自动重置为新玩法）
+ *   /api/state     POST  获取完整游戏状态（含 config 与离线结算）
+ *   /api/action    POST  执行动作（build / demolish / train / deployHero / mine / sync / recruit）
+ *   /api/leaderboard GET 天下排行榜
  *   其他路径        由 ASSETS 静态资源处理（public/）
  */
-import { PROVINCES } from './data.js';
+import { PROVINCES, PROVINCE_BY_ID, BUILDINGS, UNITS, HERO_UNIT, MINES, MAP_W, MAP_H } from './data.js';
 import {
-  PROVINCE_BY_ID,
+  createBase,
+  maxHp,
+  foodCap,
+  foodUsed,
+  normalizeBase,
+  settleOffline,
   rollGeneral,
-  computeProduction,
-  computeCombat,
-  applyMoraleAndLoyalty,
 } from './game.js';
 
 const CORS_HEADERS = {
@@ -53,194 +55,266 @@ function safeParse(str, fallback) {
   }
 }
 
-// ==================== 核心：离线产出结算 ====================
-async function refreshPlayer(db, player, vars) {
-  const now = Date.now();
-  const capHours = Number(vars.PRODUCTION_HOURS_CAP) || 12;
-  const capMs = capHours * 3600 * 1000;
-  const elapsedMs = Math.max(0, Math.min(now - player.last_updated, capMs));
-  if (elapsedMs < 1000) return player;
-  const hours = elapsedMs / 3600000;
-  const provinces = safeParse(player.provinces, []);
-  const prod = computeProduction(provinces, hours, vars);
-  const silver = Math.max(0, player.silver + prod.silver);
-  const grain = Math.max(0, player.grain + prod.grain);
-  const troops = Math.max(0, player.troops + prod.troops);
-  await db
-    .prepare('UPDATE players SET silver=?, grain=?, troops=?, last_updated=? WHERE id=?')
-    .bind(silver, grain, troops, now, player.id)
-    .run();
-  return { ...player, silver, grain, troops, last_updated: now };
+// ==================== 配置下发 ====================
+function buildConfig() {
+  return { MAP_W, MAP_H, MINES, PROVINCES, BUILDINGS, UNITS, HERO_UNIT };
+}
+
+// ==================== 地图位置校验 ====================
+
+function tileFree(base, x, y, size, ignoreId) {
+  // 地图边界
+  if (x < 1 || y < 1 || x + size > MAP_W - 1 || y + size > MAP_H - 1) return false;
+  // 不与现有建筑重叠
+  for (const b of base.buildings) {
+    if (b.id === ignoreId) continue;
+    const s = (BUILDINGS[b.type] && BUILDINGS[b.type].size) || 1;
+    if (x < b.x + s && x + size > b.x && y < b.y + s && y + size > b.y) return false;
+  }
+  // 不在银矿点上（建筑不能压矿）
+  for (const m of MINES) {
+    if (x <= m.x && m.x < x + size && y <= m.y && m.y < y + size) return false;
+  }
+  return true;
+}
+
+function inOwnedProvince(base, x, y) {
+  for (const id of base.provinces) {
+    const p = PROVINCE_BY_ID[id];
+    if (!p) continue;
+    if (x >= p.rect.x && x < p.rect.x + p.rect.w && y >= p.rect.y && y < p.rect.y + p.rect.h) return true;
+  }
+  return false;
 }
 
 // ==================== 状态组装 ====================
-function buildMap(ownedProvinceIds, vars = {}) {
-  const owned = new Set(ownedProvinceIds);
-  const sBase = Number(vars.SILVER_PER_PROVINCE_PER_HOUR) || 20;
-  const gBase = Number(vars.GRAIN_PER_PROVINCE_PER_HOUR) || 15;
-  const tBase = Number(vars.TROOPS_PER_PROVINCE_PER_HOUR) || 2;
-  return PROVINCES.map((p) => {
-    let status = 'locked';
-    if (owned.has(p.id)) status = 'owned';
-    else if (p.neighbors.some((n) => owned.has(n))) status = 'attackable';
-    return {
-      ...p,
-      status,
-      prod: {
-        silver: Math.floor(sBase + p.reward / 5),
-        grain: Math.floor(gBase + p.reward / 5),
-        troops: Math.floor(tBase + p.reward / 40),
-      },
-    };
-  });
-}
 
 async function getFullState(db, playerId, vars) {
   const player = await db.prepare('SELECT * FROM players WHERE id=?').bind(playerId).first();
   if (!player) return null;
-  const fresh = await refreshPlayer(db, player, vars);
+  let base = safeParse(player.base, null);
+  if (!base || base.version !== 2 || !Array.isArray(base.buildings)) {
+    // 旧档 / 空档：重置为新玩法开局（RTS 全新玩法）
+    base = createBase(vars);
+    await db.prepare('UPDATE players SET base=?, last_updated=? WHERE id=?').bind(JSON.stringify(base), Date.now(), playerId).run();
+  } else {
+    base = normalizeBase(base);
+    settleOffline(base, vars);
+    await db.prepare('UPDATE players SET base=?, last_updated=? WHERE id=?').bind(JSON.stringify(base), base.lastUpdated, playerId).run();
+  }
   const generals = await db
     .prepare('SELECT id, name, tier, attack, defense, loyalty, cost, created_at FROM generals WHERE player_id=? ORDER BY (tier="SSR") DESC, (tier="SR") DESC, attack DESC')
     .bind(playerId)
     .all();
   const battles = await db
-    .prepare('SELECT city, result, troops_lost, reward, detail, created_at FROM battle_logs WHERE player_id=? ORDER BY id DESC LIMIT 20')
+    .prepare('SELECT city, result, troops_lost, reward, detail, created_at FROM battle_logs WHERE player_id=? ORDER BY id DESC LIMIT 30')
     .bind(playerId)
     .all();
-  const provinces = safeParse(fresh.provinces, []);
+
+  const provinces = base.provinces;
   return {
     player: {
-      id: fresh.id,
-      name: fresh.name,
-      silver: fresh.silver,
-      grain: fresh.grain,
-      troops: fresh.troops,
-      morale: fresh.morale,
-      capital: fresh.capital,
+      id: player.id,
+      name: player.name,
       provinces,
       provinceCount: provinces.length,
-      created_at: fresh.created_at,
-      last_updated: fresh.last_updated,
-      production: computeProduction(provinces, 1, vars),
+      created_at: player.created_at,
+      last_updated: base.lastUpdated,
+      production: { silver: 0 }, // RTS 版离线产出已并入 base.silver
+    },
+    base: {
+      silver: base.silver,
+      foodCap: foodCap(base),
+      foodUsed: foodUsed(base),
+      buildings: base.buildings,
+      units: base.units,
+      enemyHp: base.enemyHp,
     },
     generals: generals.results,
     battles: battles.results,
-    map: buildMap(provinces, vars),
+    map: PROVINCES.map((p) => ({
+      id: p.id,
+      name: p.name,
+      garrison: p.garrison,
+      reward: p.reward,
+      neighbors: p.neighbors,
+      status: provinces.includes(p.id) ? 'owned' : 'locked',
+      hp: provinces.includes(p.id) ? 0 : base.enemyHp[p.id] || 0,
+    })),
     victory: provinces.length >= PROVINCES.length,
+    config: buildConfig(),
   };
 }
 
 // ==================== 业务动作 ====================
-async function handleAction(env, body) {
-  const db = env.DB;
-  const playerId = Number(body.playerId);
-  const action = body.action;
-  if (!playerId || !action) return fail('参数不完整');
+
+async function handleAction(db, playerId, body, vars) {
   const player = await db.prepare('SELECT * FROM players WHERE id=?').bind(playerId).first();
   if (!player) return fail('主公不存在', 404);
-  const fresh = await refreshPlayer(db, player, env);
-  const provinces = safeParse(fresh.provinces, []);
+  let base = safeParse(player.base, null);
+  if (!base || base.version !== 2) base = createBase(vars);
+  else base = normalizeBase(base);
+  settleOffline(base, vars);
 
-  // ---- 练兵 ----
-  if (action === 'train') {
-    const costSilver = Number(env.TRAIN_COST_SILVER) || 100;
-    const costGrain = Number(env.TRAIN_COST_GRAIN) || 80;
-    const gain = Number(env.TRAIN_GAIN_TROOPS) || 100;
-    if (fresh.silver < costSilver || fresh.grain < costGrain) {
-      return fail('粮草银两不足，无法练兵');
+  const action = body.action;
+
+  // ---- 建造 ----
+  if (action === 'build') {
+    const def = BUILDINGS[body.bId];
+    if (!def) return fail('没有这种建筑');
+    if (!def.require || base.buildings.some((b) => b.type === def.require)) {
+      // 前置满足
+    } else {
+      return fail(`需先建造「${BUILDINGS[def.require].name}」`);
     }
-    await db
-      .prepare('UPDATE players SET silver=?, grain=?, troops=? WHERE id=?')
-      .bind(fresh.silver - costSilver, fresh.grain - costGrain, fresh.troops + gain, playerId)
-      .run();
-    return ok({ message: `操练完毕，新募 ${gain} 兵马入营`, action: 'train' });
+    if (base.silver < def.cost) return fail('银两不足');
+    const size = def.size;
+    const x = Math.floor(Number(body.x));
+    const y = Math.floor(Number(body.y));
+    if (!inOwnedProvince(base, x, y)) return fail('只能在治下州郡建造');
+    if (!tileFree(base, x, y, size)) return fail('此处无法建造（被占或压矿）');
+    base.buildings.push({ id: `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, type: body.bId, x, y, hp: def.hp });
+    base.silver -= def.cost;
+    await saveBase(db, playerId, base);
+    return ok({ message: `${def.name}落成`, base: serializeBase(base) });
   }
 
-  // ---- 招募武将 ----
+  // ---- 拆除（退 50%）----
+  if (action === 'demolish') {
+    const idx = base.buildings.findIndex((b) => b.id === body.bId);
+    if (idx < 0) return fail('没有这座建筑');
+    const def = BUILDINGS[base.buildings[idx].type];
+    if (!def || def.type === 'camp') return fail('大营不可拆除');
+    base.buildings.splice(idx, 1);
+    base.silver += Math.floor(def.cost / 2);
+    await saveBase(db, playerId, base);
+    return ok({ message: `${def.name}已拆除`, base: serializeBase(base) });
+  }
+
+  // ---- 造兵 ----
+  if (action === 'train') {
+    const def = UNITS[body.uId];
+    if (!def) return fail('没有这种兵种');
+    const needBuilding = ['spear', 'archer', 'wagon'].includes(body.uId) ? 'barracks' : 'stable';
+    if (!base.buildings.some((b) => b.type === needBuilding)) {
+      return fail(`需先建造「${BUILDINGS[needBuilding].name}」`);
+    }
+    if (base.silver < def.cost) return fail('银两不足');
+    const cap = foodCap(base);
+    if (foodUsed(base) + def.food > cap) return fail('粮草不足，无法维持更多兵马');
+    base.units.push({ id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, type: body.uId, hp: def.hp });
+    base.silver -= def.cost;
+    await saveBase(db, playerId, base);
+    return ok({ message: `${def.name}入伍`, base: serializeBase(base) });
+  }
+
+  // ---- 部署武将（英雄单位）----
+  if (action === 'deployHero') {
+    const g = await db.prepare('SELECT * FROM generals WHERE id=? AND player_id=?').bind(Number(body.gId), playerId).first();
+    if (!g) return fail('没有这位武将');
+    if (base.units.some((u) => u.heroId === g.id)) return fail('这位武将已在阵中');
+    if (foodUsed(base) + HERO_UNIT.food > foodCap(base)) return fail('粮草不足，无法请出武将');
+    base.units.push({
+      id: `h_${g.id}`,
+      type: 'hero',
+      heroId: g.id,
+      heroName: g.name,
+      hp: HERO_UNIT.hp,
+      atk: HERO_UNIT.atk,
+      range: HERO_UNIT.range,
+      speed: HERO_UNIT.speed,
+    });
+    await saveBase(db, playerId, base);
+    return ok({ message: `${g.name}提刀上马，随军出征！`, base: serializeBase(base) });
+  }
+
+  // ---- 辎重车交银（每趟 1~50）----
+  if (action === 'mine') {
+    const amount = Math.min(50, Math.max(1, Math.floor(Number(body.amount) || 0)));
+    base.silver += amount;
+    await saveBase(db, playerId, base);
+    return ok({ message: `辎重车缴回银两 ${amount}`, base: serializeBase(base) });
+  }
+
+  // ---- 战斗结束 / 定期同步（全量覆盖本地状态）----
+  if (action === 'sync') {
+    const incoming = normalizeBase(body.base || {});
+    const prevProvinces = new Set(base.provinces);
+    base = incoming;
+    base.silver = Math.max(0, base.silver);
+    base.lastUpdated = Date.now();
+    // 占领检测：与旧存档相比新增的州（需相邻，防越级占领）
+    const newly = [];
+    for (const id of base.provinces) {
+      if (prevProvinces.has(id)) continue;
+      const p = PROVINCE_BY_ID[id];
+      if (!p || p.home) continue;
+      if (p.neighbors.some((n) => prevProvinces.has(n) || base.provinces.includes(n))) {
+        newly.push(p);
+      }
+    }
+    // enemyHp 中也可能存在 hp<=0 的待归附州（兼容旧同步格式）
+    for (const id of Object.keys(incoming.enemyHp || {})) {
+      const p = PROVINCE_BY_ID[id];
+      if (p && (incoming.enemyHp[id] || 0) <= 0 && !base.provinces.includes(id)) {
+        if (p.neighbors.some((n) => base.provinces.includes(n))) {
+          base.provinces.push(id);
+          newly.push(p);
+        }
+      }
+    }
+    delete base.enemyHp;
+    base.enemyHp = {};
+    for (const p of PROVINCES) {
+      if (!base.provinces.includes(p.id) && p.garrison > 0) {
+        base.enemyHp[p.id] = Math.max(1, Math.floor(Number(incoming.enemyHp[p.id]) || p.garrison * 3));
+      }
+    }
+    await saveBase(db, playerId, base);
+    if (newly.length) {
+      for (const p of newly) {
+        const reward = Math.floor(p.garrison * 0.3);
+        await db
+          .prepare('INSERT INTO battle_logs (player_id, city, result, troops_lost, reward, detail, created_at) VALUES (?,?,?,?,?,?,?)')
+          .bind(playerId, `${p.name}`, 'win', 0, reward, `攻克${p.name}，州郡归心，缴获银两 ${reward}。`, Date.now())
+          .run();
+      }
+    }
+    return ok({ message: newly.length ? `捷报！新据 ${newly.map((p) => p.name).join('、')}` : '军情已归档', base: serializeBase(base) });
+  }
+
+  // ---- 招募武将（抽卡）----
   if (action === 'recruit') {
     const general = rollGeneral();
-    if (fresh.silver < general.cost) {
-      return fail('银两不足，招募失败', 400, { recruitCost: general.cost });
-    }
+    if (base.silver < general.cost) return fail('银两不足，招募失败', 400, { recruitCost: general.cost });
     await db
       .prepare('INSERT INTO generals (player_id, name, tier, attack, defense, loyalty, cost, created_at) VALUES (?,?,?,?,?,?,?,?)')
       .bind(playerId, general.name, general.tier, general.attack, general.defense, general.loyalty, general.cost, Date.now())
       .run();
-    await db
-      .prepare('UPDATE players SET silver=? WHERE id=?')
-      .bind(fresh.silver - general.cost, playerId)
-      .run();
-    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！`, general, action: 'recruit' });
-  }
-
-  // ---- 攻城 ----
-  if (action === 'attack') {
-    const cityId = body.cityId;
-    const province = PROVINCE_BY_ID[cityId];
-    if (!province) return fail('没有这座城');
-    if (provinces.includes(cityId)) return fail('此州已在治下');
-    if (!province.neighbors.some((n) => provinces.includes(n))) return fail('须先攻占相邻州，方可挥师此城');
-    if (fresh.troops < 50) return fail('兵力不足 50，无法出征');
-
-    const gRes = await db
-      .prepare('SELECT id, name, tier, attack, defense, loyalty FROM generals WHERE player_id=?')
-      .bind(playerId)
-      .all();
-    const generals = gRes.results.map((g) => ({ ...g }));
-    const result = computeCombat(fresh, province, generals);
-
-    const newTroops = Math.max(0, fresh.troops - result.troopsLost);
-    let newMorale = fresh.morale;
-    let newProvinces = provinces;
-    let silver = fresh.silver;
-    let grain = fresh.grain;
-    let reward = 0;
-
-    if (result.win) {
-      newProvinces = [...provinces, cityId];
-      newMorale = Math.min(100, fresh.morale + 2);
-      reward = Math.floor(province.garrison * 0.3);
-      silver += reward;
-      grain += reward;
-      result.events.push(`缴获银两 ${reward}、粮草 ${reward}，州郡归心。`);
-    } else {
-      newMorale = Math.max(10, fresh.morale - 12);
-    }
-
-    // 武将忠诚结算
-    const loyalty = applyMoraleAndLoyalty(generals, result.win);
-    const desertIds = [];
-    const surviveIds = [];
-    for (const g of generals) {
-      if (g.loyalty < 20) desertIds.push(g.id);
-      else surviveIds.push(g);
-    }
-    // 持久化：存活武将的新忠诚写回，弃主武将删除
-    for (const g of surviveIds) {
-      await db.prepare('UPDATE generals SET loyalty=? WHERE id=?').bind(g.loyalty, g.id).run();
-    }
-    if (desertIds.length) {
-      await db.prepare(`DELETE FROM generals WHERE id IN (${desertIds.map(() => '?').join(',')})`).bind(...desertIds).run();
-    }
-    result.events.push(...loyalty.events);
-
-    await db
-      .prepare('UPDATE players SET silver=?, grain=?, troops=?, morale=?, provinces=? WHERE id=?')
-      .bind(silver, grain, newTroops, newMorale, JSON.stringify(newProvinces), playerId)
-      .run();
-    await db
-      .prepare('INSERT INTO battle_logs (player_id, city, result, troops_lost, reward, detail, created_at) VALUES (?,?,?,?,?,?,?)')
-      .bind(playerId, province.name, result.win ? 'win' : 'lose', result.troopsLost, reward, result.events.join(' '), Date.now())
-      .run();
-
-    return ok({
-      message: result.win ? `捷报！攻克${province.name}！` : `${province.name}久攻不下……`,
-      result: { win: result.win, troopsLost: result.troopsLost, reward, events: result.events },
-      action: 'attack',
-    });
+    base.silver -= general.cost;
+    await saveBase(db, playerId, base);
+    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！`, general, base: serializeBase(base) });
   }
 
   return fail('未知操作');
+}
+
+function serializeBase(base) {
+  return {
+    silver: base.silver,
+    foodCap: foodCap(base),
+    foodUsed: foodUsed(base),
+    buildings: base.buildings,
+    units: base.units,
+    enemyHp: base.enemyHp,
+  };
+}
+
+async function saveBase(db, playerId, base) {
+  await db
+    .prepare('UPDATE players SET base=?, last_updated=? WHERE id=?')
+    .bind(JSON.stringify(base), Date.now(), playerId)
+    .run();
 }
 
 // ==================== 路由 ====================
@@ -251,7 +325,7 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    // 注册 / 登录（无密码：名号即账号，已存在则直接回到旧档）
+    // 注册 / 登录
     if (url.pathname === '/api/register' && request.method === 'POST') {
       const body = await readJson(request);
       const name = String(body?.name || '').trim().slice(0, 12);
@@ -259,8 +333,9 @@ export default {
       const dup = await env.DB.prepare('SELECT id, name FROM players WHERE name=?').bind(name).first();
       if (dup) return ok({ playerId: dup.id, name: dup.name, resumed: true });
       const now = Date.now();
+      const base = createBase(env);
       const res = await env.DB
-        .prepare('INSERT INTO players (name, silver, grain, troops, morale, capital, provinces, last_updated, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+        .prepare('INSERT INTO players (name, silver, grain, troops, morale, capital, provinces, base, last_updated, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
         .bind(
           name,
           Number(env.BASE_SILVER) || 1500,
@@ -269,6 +344,7 @@ export default {
           Number(env.BASE_MORALE) || 100,
           '许昌',
           JSON.stringify(['yuzhou']),
+          JSON.stringify(base),
           now,
           now
         )
@@ -289,17 +365,23 @@ export default {
     // 执行动作
     if (url.pathname === '/api/action' && request.method === 'POST') {
       const body = await readJson(request);
-      return handleAction(env, body);
+      const playerId = Number(body?.playerId);
+      if (!playerId || !body?.action) return fail('参数不完整');
+      return handleAction(env.DB, playerId, body, env);
     }
 
     // 排行榜
     if (url.pathname === '/api/leaderboard' && request.method === 'GET') {
       const rows = await env.DB
-        .prepare('SELECT id, name, silver, troops, provinces FROM players ORDER BY troops DESC LIMIT 200')
+        .prepare('SELECT id, name, base FROM players')
         .all();
       const list = rows.results
-        .map((r) => ({ id: r.id, name: r.name, silver: r.silver, troops: r.troops, provinces: safeParse(r.provinces, []).length }))
-        .sort((a, b) => b.provinces - a.provinces || b.troops - a.troops)
+        .map((r) => {
+          const base = safeParse(r.base, null);
+          const provinces = base && Array.isArray(base.provinces) ? base.provinces.length : 0;
+          return { id: r.id, name: r.name, provinces, silver: base ? base.silver : 0 };
+        })
+        .sort((a, b) => b.provinces - a.provinces || b.silver - a.silver)
         .slice(0, 20)
         .map((r, i) => ({ rank: i + 1, ...r }));
       return ok({ list });
