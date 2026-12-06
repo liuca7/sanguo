@@ -1,9 +1,9 @@
 /**
  * 三国霸业 · 即时战略版 —— Cloudflare Worker 入口
  * 路由：
- *   /api/register  POST  注册主公（名号已存在则直接登录继续；旧档自动重置为新玩法）
+ *   /api/register  POST  注册主公（名号已存在则重置开新局；不带 reset 则续档）
  *   /api/state     POST  获取完整游戏状态（含 config 与离线结算）
- *   /api/action    POST  执行动作（build / demolish / train / deployHero / mine / sync / recruit）
+ *   /api/action    POST  执行动作（build / demolish / train / deployHero / mine / sync / recruit / conquer）
  *   /api/leaderboard GET 天下排行榜
  *   其他路径        由 ASSETS 静态资源处理（public/）
  */
@@ -37,6 +37,35 @@ function ok(data) {
 
 function fail(message, status = 400, extra = {}) {
   return json({ ok: false, error: message, ...extra }, status);
+}
+
+/** 409：存档版本冲突（别处已更新） */
+function conflict(rev) {
+  return json({ ok: false, code: 'STALE', error: '存档已在别处更新，请重新同步', rev: Number(rev) || 0 }, 409);
+}
+
+/* ---------- P1：rev 列自动检测（老库首次请求时补列） ---------- */
+let revReady = false;
+let hasRev = false;
+let hasBackup = false;
+async function ensureRev(db) {
+  if (revReady) return hasRev;
+  try {
+    const info = await db.prepare('PRAGMA table_info(players)').all();
+    const names = (info.results || []).map((c) => c.name);
+    hasRev = names.includes('rev');
+    hasBackup = names.includes('base_backup');
+    if (!hasRev) {
+      try { await db.prepare('ALTER TABLE players ADD COLUMN rev INTEGER NOT NULL DEFAULT 0').run(); hasRev = true; } catch { /* 并发重复列，忽略 */ }
+    }
+    if (!hasBackup) {
+      try { await db.prepare('ALTER TABLE players ADD COLUMN base_backup TEXT').run(); hasBackup = true; } catch { /* 同上 */ }
+    }
+    revReady = true;
+  } catch {
+    revReady = true; // 读不到表结构就降级运行，不再重试
+  }
+  return hasRev;
 }
 
 async function readJson(req) {
@@ -113,6 +142,7 @@ async function getFullState(db, playerId, vars) {
 
   const provinces = base.provinces;
   return {
+    rev: Number(player.rev) || 0,
     player: {
       id: player.id,
       name: player.name,
@@ -129,6 +159,8 @@ async function getFullState(db, playerId, vars) {
       buildings: base.buildings,
       units: base.units,
       enemyHp: base.enemyHp,
+      fallen: base.fallen || [],
+      provinces,
     },
     generals: generals.results,
     battles: battles.results,
@@ -151,9 +183,13 @@ async function getFullState(db, playerId, vars) {
 async function handleAction(db, playerId, body, vars) {
   const player = await db.prepare('SELECT * FROM players WHERE id=?').bind(playerId).first();
   if (!player) return fail('主公不存在', 404);
+  const rev = Number(player.rev) || 0;
+  // 客户端版本对不上 = 它手里的存档已过期，拒绝写入（防止旧页面覆盖新进度）
+  if (body.rev !== undefined && Number(body.rev) !== rev) return conflict(rev);
   let base = safeParse(player.base, null);
   if (!base || base.version !== 2) base = createBase(vars);
   else base = normalizeBase(base);
+  if (!Array.isArray(base.fallen)) base.fallen = [];
   settleOffline(base, vars);
 
   const action = body.action;
@@ -175,8 +211,9 @@ async function handleAction(db, playerId, body, vars) {
     if (!tileFree(base, x, y, size)) return fail('此处无法建造（被占或压矿）');
     base.buildings.push({ id: `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, type: body.bId, x, y, hp: def.hp });
     base.silver -= def.cost;
-    await saveBase(db, playerId, base);
-    return ok({ message: `${def.name}落成`, base: serializeBase(base) });
+    const c1 = await saveOrConflict(db, playerId, base, rev);
+    if (c1) return c1;
+    return ok({ message: `${def.name}落成`, base: serializeBase(base), rev: rev + 1 });
   }
 
   // ---- 拆除（退 50%）----
@@ -187,8 +224,9 @@ async function handleAction(db, playerId, body, vars) {
     if (!def || def.type === 'camp') return fail('大营不可拆除');
     base.buildings.splice(idx, 1);
     base.silver += Math.floor(def.cost / 2);
-    await saveBase(db, playerId, base);
-    return ok({ message: `${def.name}已拆除`, base: serializeBase(base) });
+    const c2 = await saveOrConflict(db, playerId, base, rev);
+    if (c2) return c2;
+    return ok({ message: `${def.name}已拆除`, base: serializeBase(base), rev: rev + 1 });
   }
 
   // ---- 造兵 ----
@@ -204,14 +242,16 @@ async function handleAction(db, playerId, body, vars) {
     if (foodUsed(base) + def.food > cap) return fail('粮草不足，无法维持更多兵马');
     base.units.push({ id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, type: body.uId, hp: def.hp });
     base.silver -= def.cost;
-    await saveBase(db, playerId, base);
-    return ok({ message: `${def.name}入伍`, base: serializeBase(base) });
+    const c3 = await saveOrConflict(db, playerId, base, rev);
+    if (c3) return c3;
+    return ok({ message: `${def.name}入伍`, base: serializeBase(base), rev: rev + 1 });
   }
 
   // ---- 部署武将（英雄单位）----
   if (action === 'deployHero') {
     const g = await db.prepare('SELECT * FROM generals WHERE id=? AND player_id=?').bind(Number(body.gId), playerId).first();
     if (!g) return fail('没有这位武将');
+    if ((base.fallen || []).map(Number).includes(Number(g.id))) return fail('这位武将已阵亡，此役不能再用');
     if (base.units.some((u) => u.heroId === g.id)) return fail('这位武将已在阵中');
     if (foodUsed(base) + HERO_UNIT.food > foodCap(base)) return fail('粮草不足，无法请出武将');
     base.units.push({
@@ -224,63 +264,116 @@ async function handleAction(db, playerId, body, vars) {
       range: HERO_UNIT.range,
       speed: HERO_UNIT.speed,
     });
-    await saveBase(db, playerId, base);
-    return ok({ message: `${g.name}提刀上马，随军出征！`, base: serializeBase(base) });
+    const c4 = await saveOrConflict(db, playerId, base, rev);
+    if (c4) return c4;
+    return ok({ message: `${g.name}提刀上马，随军出征！`, base: serializeBase(base), rev: rev + 1 });
   }
 
   // ---- 辎重车交银（每趟 1~50）----
   if (action === 'mine') {
     const amount = Math.min(50, Math.max(1, Math.floor(Number(body.amount) || 0)));
     base.silver += amount;
-    await saveBase(db, playerId, base);
-    return ok({ message: `辎重车缴回银两 ${amount}`, base: serializeBase(base) });
+    const c5 = await saveOrConflict(db, playerId, base, rev);
+    if (c5) return c5;
+    return ok({ message: `辎重车缴回银两 ${amount}`, base: serializeBase(base), rev: rev + 1 });
   }
 
-  // ---- 战斗结束 / 定期同步（全量覆盖本地状态）----
+  // ---- 攻占州郡（唯一的占领入口，服务端校验相邻与连通）----
+  if (action === 'conquer') {
+    const p = PROVINCE_BY_ID[String(body.provinceId || '')];
+    if (!p || p.home) return fail('没有这个州郡');
+    if (base.provinces.includes(p.id)) return fail('此州已在治下');
+    if (!p.neighbors.some((n) => base.provinces.includes(n))) return fail('与治下州郡不相邻，无法出兵');
+    const hp = Number(base.enemyHp[p.id]);
+    if (!(hp <= 1)) return fail('敌营尚未攻破');
+    base.provinces.push(p.id);
+    delete base.enemyHp[p.id];
+    const reward = Math.floor(p.garrison * 0.3);
+    base.silver += reward;
+    base.lastUpdated = Date.now();
+    const c0 = await saveOrConflict(db, playerId, base, rev);
+    if (c0) return c0;
+    await db
+      .prepare('INSERT INTO battle_logs (player_id, city, result, troops_lost, reward, detail, created_at) VALUES (?,?,?,?,?,?,?)')
+      .bind(playerId, p.name, 'win', 0, reward, `攻克${p.name}，州郡归心，缴获银两 ${reward}。`, Date.now())
+      .run();
+    return ok({ message: `捷报！攻克${p.name}`, reward, base: serializeBase(base), rev: rev + 1 });
+  }
+
+  // ---- 战斗结束 / 定期同步（只接受“不会让存档变强”的变化）----
   if (action === 'sync') {
     const incoming = normalizeBase(body.base || {});
-    const prevProvinces = new Set(base.provinces);
-    base = incoming;
-    base.silver = Math.max(0, base.silver);
-    base.lastUpdated = Date.now();
-    // 占领检测：与旧存档相比新增的州（需相邻，防越级占领）
-    const newly = [];
-    for (const id of base.provinces) {
-      if (prevProvinces.has(id)) continue;
-      const p = PROVINCE_BY_ID[id];
-      if (!p || p.home) continue;
-      if (p.neighbors.some((n) => prevProvinces.has(n) || base.provinces.includes(n))) {
-        newly.push(p);
-      }
+    const owned = base.provinces.slice();
+
+    // 1) 州郡只能是已有州的子集：新增州必须走 conquer
+    const provinces = incoming.provinces.filter((id) => owned.includes(id));
+
+    // 2) 已阵亡武将只增不减
+    const fallen = Array.from(new Set([
+      ...(Array.isArray(base.fallen) ? base.fallen.map(Number) : []),
+      ...(Array.isArray(incoming.fallen) ? incoming.fallen.map(Number) : []),
+    ])).filter((id) => Number.isFinite(id) && id > 0);
+
+    // 3) 建筑：类型合法、落在治下州、不压矿不重叠、血量不超上限、最多 80 座
+    const buildings = [];
+    for (const b of incoming.buildings) {
+      const def = BUILDINGS[b.type];
+      if (!def) continue;
+      const x = Math.floor(Number(b.x)), y = Math.floor(Number(b.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const view = { buildings, provinces };
+      if (!inOwnedProvince(view, x, y)) continue;
+      if (!tileFree(view, x, y, def.size, b.id)) continue;
+      buildings.push({
+        id: String(b.id || `b_${buildings.length}`),
+        type: b.type, x, y,
+        hp: Math.max(1, Math.min(def.hp, Math.floor(Number(b.hp) || def.hp))),
+      });
+      if (buildings.length >= 80) break;
     }
-    // enemyHp 中也可能存在 hp<=0 的待归附州（兼容旧同步格式）
-    for (const id of Object.keys(incoming.enemyHp || {})) {
-      const p = PROVINCE_BY_ID[id];
-      if (p && (incoming.enemyHp[id] || 0) <= 0 && !base.provinces.includes(id)) {
-        if (p.neighbors.some((n) => base.provinces.includes(n))) {
-          base.provinces.push(id);
-          newly.push(p);
-        }
-      }
+
+    // 4) 单位：类型合法、血量不超上限、最多 200 支
+    const units = [];
+    for (const u of incoming.units) {
+      if (u.type !== 'hero' && !UNITS[u.type]) continue;
+      const max = u.type === 'hero'
+        ? (Number(u.maxHp) > 0 ? Math.min(1200, Number(u.maxHp)) : HERO_UNIT.hp)
+        : UNITS[u.type].hp;
+      units.push({
+        ...u,
+        id: String(u.id || `u_${units.length}`),
+        hp: Math.max(1, Math.min(max, Math.floor(Number(u.hp) || 1))),
+      });
+      if (units.length >= 200) break;
     }
-    delete base.enemyHp;
-    base.enemyHp = {};
+
+    // 5) 银两只能减少：产出只能走 mine / conquer，不能靠 sync 凭空加钱
+    const silver = Math.max(0, Math.min(Math.floor(Number(base.silver) || 0), Math.floor(Number(incoming.silver) || 0)));
+
+    // 6) 敌营血量只降不升、不低于 1；且只有“与治下相邻的州”允许变动，其余保持原值
+    const enemyHp = {};
     for (const p of PROVINCES) {
-      if (!base.provinces.includes(p.id) && p.garrison > 0) {
-        base.enemyHp[p.id] = Math.max(1, Math.floor(Number(incoming.enemyHp[p.id]) || p.garrison * 3));
-      }
+      if (provinces.includes(p.id) || p.garrison <= 0) continue;
+      const maxHp0 = p.garrison * 3;
+      const old = Number.isFinite(Number(base.enemyHp[p.id])) ? Number(base.enemyHp[p.id]) : maxHp0;
+      const inc = Number(incoming.enemyHp[p.id]);
+      const isFrontline = (p.neighbors || []).some((n) => provinces.includes(n));
+      const next = isFrontline && Number.isFinite(inc) ? Math.min(old, inc) : old;
+      enemyHp[p.id] = Math.max(1, Math.floor(next));
     }
-    await saveBase(db, playerId, base);
-    if (newly.length) {
-      for (const p of newly) {
-        const reward = Math.floor(p.garrison * 0.3);
-        await db
-          .prepare('INSERT INTO battle_logs (player_id, city, result, troops_lost, reward, detail, created_at) VALUES (?,?,?,?,?,?,?)')
-          .bind(playerId, `${p.name}`, 'win', 0, reward, `攻克${p.name}，州郡归心，缴获银两 ${reward}。`, Date.now())
-          .run();
-      }
-    }
-    return ok({ message: newly.length ? `捷报！新据 ${newly.map((p) => p.name).join('、')}` : '军情已归档', base: serializeBase(base) });
+
+    base.silver = silver;
+    base.buildings = buildings;
+    base.units = units;
+    base.provinces = provinces;
+    base.fallen = fallen;
+    base.enemyHp = enemyHp;
+    base.foodUsed = Math.max(0, Math.floor(Number(incoming.foodUsed) || 0));
+    base.lastUpdated = Date.now();
+
+    const c7 = await saveOrConflict(db, playerId, base, rev);
+    if (c7) return c7;
+    return ok({ message: '军情已归档', base: serializeBase(base), rev: rev + 1 });
   }
 
   // ---- 招募武将（抽卡）----
@@ -292,8 +385,9 @@ async function handleAction(db, playerId, body, vars) {
       .bind(playerId, general.name, general.tier, general.attack, general.defense, general.loyalty, general.cost, Date.now())
       .run();
     base.silver -= general.cost;
-    await saveBase(db, playerId, base);
-    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！`, general, base: serializeBase(base) });
+    const c6 = await saveOrConflict(db, playerId, base, rev);
+    if (c6) return c6;
+    return ok({ message: `${general.name}（${general.tier}）愿效犬马之劳！`, general, base: serializeBase(base), rev: rev + 1 });
   }
 
   return fail('未知操作');
@@ -307,14 +401,33 @@ function serializeBase(base) {
     buildings: base.buildings,
     units: base.units,
     enemyHp: base.enemyHp,
+    fallen: base.fallen || [],
   };
 }
 
-async function saveBase(db, playerId, base) {
-  await db
-    .prepare('UPDATE players SET base=?, last_updated=? WHERE id=?')
-    .bind(JSON.stringify(base), Date.now(), playerId)
+/** 乐观锁写入：只有当前 rev 仍等于读档时的 rev 才写入，返回是否成功 */
+async function saveBase(db, playerId, base, rev) {
+  if (!hasRev) {
+    // 降级：库还没补 rev 列（DDL 被拒），退回旧写法
+    await db
+      .prepare('UPDATE players SET base=?, last_updated=? WHERE id=?')
+      .bind(JSON.stringify(base), Date.now(), playerId)
+      .run();
+    return true;
+  }
+  const res = await db
+    .prepare('UPDATE players SET base=?, last_updated=?, rev=COALESCE(rev,0)+1 WHERE id=? AND COALESCE(rev,0)=?')
+    .bind(JSON.stringify(base), Date.now(), playerId, Number(rev) || 0)
     .run();
+  return Number(res.meta && res.meta.changes) > 0;
+}
+
+/** 写入成功返回 null；失败返回 409 Response（附带最新 rev） */
+async function saveOrConflict(db, playerId, base, rev) {
+  const saved = await saveBase(db, playerId, base, rev);
+  if (saved) return null;
+  const cur = await db.prepare('SELECT COALESCE(rev,0) AS rev FROM players WHERE id=?').bind(playerId).first();
+  return conflict(cur && cur.rev);
 }
 
 // ==================== 路由 ====================
@@ -324,13 +437,34 @@ export default {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
+    await ensureRev(env.DB);
 
     // 注册 / 登录
     if (url.pathname === '/api/register' && request.method === 'POST') {
       const body = await readJson(request);
       const name = String(body?.name || '').trim().slice(0, 12);
       if (!name) return fail('请留下主公名号');
-      const dup = await env.DB.prepare('SELECT id, name FROM players WHERE name=?').bind(name).first();
+      const reset = body?.reset === true;
+      const dup = await env.DB.prepare('SELECT id, name, base FROM players WHERE name=?').bind(name).first();
+
+      // 点「入主中原」= 主动重置：旧档写入 base_backup，直接开新局（武将一并清空）
+      if (dup && reset) {
+        const fresh = createBase(env);
+        try { await env.DB.prepare('DELETE FROM generals WHERE player_id=?').bind(dup.id).run(); } catch { /* 表不存在时忽略 */ }
+        if (hasRev && hasBackup) {
+          await env.DB
+            .prepare('UPDATE players SET base=?, base_backup=?, last_updated=?, rev=0 WHERE id=?')
+            .bind(JSON.stringify(fresh), dup.base || null, Date.now(), dup.id)
+            .run();
+        } else {
+          await env.DB
+            .prepare('UPDATE players SET base=?, last_updated=? WHERE id=?')
+            .bind(JSON.stringify(fresh), Date.now(), dup.id)
+            .run();
+        }
+        return ok({ playerId: dup.id, name: dup.name, reset: true });
+      }
+
       if (dup) return ok({ playerId: dup.id, name: dup.name, resumed: true });
       const now = Date.now();
       const base = createBase(env);
@@ -349,7 +483,7 @@ export default {
           now
         )
         .run();
-      return ok({ playerId: res.meta.last_row_id, name });
+      return ok({ playerId: res.meta.last_row_id, name, reset: true });
     }
 
     // 游戏状态
