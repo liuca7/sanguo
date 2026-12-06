@@ -1,148 +1,268 @@
-# 三国霸业 · Sanguo
+# 三国霸业 · Sanguo（即时战略版）
 
-基于 **Cloudflare 全栈**（Workers 静态资源 + Workers API + D1 数据库）的三国策略小游戏，全部跑在 Cloudflare 免费额度内（白嫖方案）。
+基于 **Cloudflare 全栈**（Workers 静态资源 + Workers API + D1 数据库）的三国题材 **红警式即时战略（RTS）** 小游戏，全部跑在 Cloudflare 免费额度内。
 
-> 汉室倾颓，群雄并起。你从许昌起兵，招募武将、练兵屯粮、攻城略地，剑指十三州，一统天下。
+> 汉室倾颓，群雄并起。你从豫州许昌起兵，建基地、屯粮草、采矿脉、练精兵，实时指挥部队推平十三州敌营，一统天下。
+
+在线试玩：`https://sanguo.liuca7.workers.dev`
 
 ---
 
-## 技术架构
+## 一、这版和以前不一样
+
+| | 旧版（回合制） | 现版（即时战略） |
+|---|---|---|
+| 战斗 | 点按钮算胜负 | 地图上实时指挥，单位自动索敌开火 |
+| 经营 | 只有数值 | 建基地、军屯、屯田所、校场、马厩、箭楼 |
+| 资源 | 银两 + 粮草 | 银两（建造/造兵）+ 粮草（人口上限，类比红警电力） |
+| 地图 | 抽象列表 | 100×70 格战场，十三州各有敌营、箭楼、守军 |
+| 胜利 | 占 13 州 | 推平 13 座敌营 |
+
+---
+
+## 二、五分钟上手
+
+1. 输入主公名号 →「入主中原」
+2. 先点「**军屯**」，在地图上找空地左键放下（粮草上限 +50）
+3. 再造「**校场**」，然后造 3~5 个「**枪兵**」
+4. 建「**屯田所**」：**必须建在银矿旁边**（地图上的灰色「银」点），辎重车会自动往返采银
+5. 选中枪兵 → **右键点相邻州的敌营** → 部队自动行军、进射程就开打
+6. 打掉敌营血条即占领该州，银两产出变快，再打下一座
+
+---
+
+## 三、操作方式
+
+| 操作 | 效果 |
+|---|---|
+| 左键单击 | 选中一个单位 / 一座建筑 |
+| 左键拖拽（框选） | 选中框内所有部队 |
+| 右键点敌人 | 全军出击（自动追击 + 进入射程开火） |
+| 右键点空地 | 行军到该点 |
+| 中键按住拖动 | 平移视角 |
+| 滚轮 | 缩放（0.12× ~ 2.5×） |
+| 建造流程 | 点侧栏按钮 → 鼠标跟随绿/红预览框 → 左键落位（红色=不可建） |
+| 右键（建造中） | 取消建造 |
+| 「拆除选中建筑」 | 返还 50% 造价，大营不可拆 |
+
+---
+
+## 四、经济系统
+
+### 银两
+- 初始 1500（`BASE_SILVER`）
+- 来源：辎重车往返银矿，每趟 +50；占领州郡一次性缴获（`守军 × 0.3`）
+- 用途：建造、造兵、招募武将
+- 离线产出：已占州每州每小时 `20 + 州奖励/5` 银两，最多累计 **12 小时**（`PRODUCTION_HOURS_CAP`）
+
+### 粮草（人口上限）
+- **不是消耗品，而是上限**：每支部队占固定粮草，占用总量不能超过上限
+- 上限来源：大营 +100，每座军屯 +50
+- 初始建筑为大营 + 1 军屯 + 校场，故开局上限 150
+
+---
+
+## 五、建筑一览
+
+| 建筑 | 造价 | 占地 | 血量 | 前置 | 作用 |
+|---|---|---|---|---|---|
+| 大营 camp | 0 | 3×3 | 4000 | — | 基地核心，粮草上限 +100，被毁则全盘告急 |
+| 军屯 grain | 200 | 2×2 | 900 | — | 粮草上限 +50，可重复建 |
+| 屯田所 mine | 300 | 2×2 | 1000 | 军屯 | 必须建在银矿 3 格内，辎重车采银点 |
+| 校场 barracks | 250 | 2×2 | 1100 | — | 训练枪兵、弓兵、辎重车 |
+| 马厩 stable | 450 | 2×2 | 1300 | 校场 | 训练骑兵、冲车、投石车 |
+| 箭楼 tower | 150 | 1×1 | 800 | 校场 | 自动攻击进入射程的敌军，攻 38 / 射程 6 |
+
+> 建筑只能建在**已占领州**的地块上，不能压银矿、不能与既有建筑重叠。
+
+---
+
+## 六、兵种一览
+
+| 兵种 | 造价 | 血 | 攻 | 射程 | 速度 | 占粮 | 克制 | 对建筑 |
+|---|---|---|---|---|---|---|---|---|
+| 枪兵 spear | 80 | 130 | 16 | 1 | 1.7 | 1 | 克骑兵 ×2 | 0.6× |
+| 弓兵 archer | 120 | 85 | 20 | 5 | 1.4 | 1 | 克枪兵 ×2 | 0.5× |
+| 骑兵 cavalry | 220 | 170 | 24 | 1 | 3.1 | 2 | 克弓兵 ×2 | 0.7× |
+| 冲车 ram | 320 | 520 | 36 | 1 | 1.0 | 2 | — | **3×**（拆营主力） |
+| 投石车 catapult | 280 | 170 | 42 | 7 | 0.9 | 2 | — | **2×**（远程拆营） |
+| 辎重车 wagon | 160 | 300 | 0 | 0 | 1.5 | 0 | — | 不参战，专职采矿 |
+
+- 造兵建筑：枪兵 / 弓兵 / 辎重车 → **校场**；骑兵 / 冲车 / 投石车 → **马厩**
+- 克制关系闭环：**枪 → 骑 → 弓 → 枪**
+- 打敌营（建筑）伤害倍率低，所以真正拆营要靠冲车、投石车，或英雄
+
+---
+
+## 七、武将（英雄单位）
+
+- 招募：点右上角「招募武将」，消耗银两，概率 **SSR 5% / SR 25% / R 70%**，卡池 45 位三国名将
+- 部署：点武将柁里的名字即可上场，同一武将不可同时上阵两支
+- 英雄属性：血 650 / 攻 55 / 射程 2 / 速度 2.2 / 占粮 5 / 对建筑 1.5×
+- 阵亡后 **20 秒**在大营旁复活（不会永久损失）
+- 武将的武/防/忠目前用于展示与后续扩展，实时战斗统一使用英雄单位数值
+
+---
+
+## 八、战斗规则
+
+- 单位进入射程后**自动索敌、自动开火**，攻击间隔约 1~1.2 秒
+- 超出射程会**自动追击**（沿寻路接近目标），进入射程即停下开打
+- 弓兵、投石车、箭楼有**弹道轨迹**动画
+- 敌营守军：枪兵 `ceil(守军/550)` 支 + 弓兵 `ceil(守军/800)` 支，箭楼 `1~4` 座（每座 800 血、攻 38、射程 6）
+- 守军会主动追击靠近的部队；无敌军时在营地附近巡逻
+- 自己的箭楼会攻击进入射程的敌军
+
+---
+
+## 九、十三州与推进路线
+
+- 只能进攻**与已占州相邻**的州（未接壤的敌营处于「未开战」状态）
+- 敌营血量 = `守军 × 3`，打空即占领
+- 占领奖励银两 = `守军 × 0.3`
+
+| 州 | 守军 | 奖励 | 相邻州 |
+|---|---|---|---|
+| 凉州 | 2000 | 140 | 司隶、并州、益州 |
+| 并州 | 1400 | 90 | 司隶、冀州、幽州、凉州 |
+| 幽州 | 1800 | 120 | 冀州、并州、青州 |
+| 冀州 | 1600 | 110 | 兖州、并州、幽州、青州 |
+| 青州 | 1000 | 80 | 冀州、兖州、徐州、幽州 |
+| 司隶 | 2400 | 150 | 豫州、兖州、并州、凉州、荆州 |
+| 兖州 | 900 | 70 | 司隶、豫州、冀州、青州、徐州 |
+| 徐州 | 800 | 60 | 兖州、豫州、青州、扬州 |
+| 扬州 | 1500 | 100 | 豫州、徐州、荆州、交州 |
+| **豫州（出生地）** | 0 | 40 | 司隶、兖州、徐州、扬州、荆州 |
+| 荆州 | 1700 | 115 | 司隶、豫州、扬州、益州、交州 |
+| 益州 | 1900 | 130 | 荆州、凉州、交州 |
+| 交州 | 1300 | 85 | 扬州、荆州、益州 |
+
+**推荐路线**：徐州（800，最软）→ 兖州（900）→ 青州（1000）→ 冀州 → 并州 → 幽州 → 司隶 → 凉州 → 益州 → 荆州 → 交州 → 扬州。越往后守军越厚，记得先把军屯和屯田所铺满。
+
+占领全部 13 州 → 触发「天下归一」。
+
+---
+
+## 十、存档与离线
+
+- 前端每 **15 秒**自动把战况同步到 D1；占领州郡时立即同步并写战报
+- 刷新页面、关掉浏览器都不丢档，输入同一名字即接着玩
+- 离线期间按 `lastUpdated` 补发银两（最多 12 小时），所以下线前先把州占满更划算
+
+---
+
+## 十一、技术架构
 
 ```
-浏览器（public/ 静态页面）
-   │  https://sanguo.<你的子域>.workers.dev
+浏览器（public/ 静态页面 + Canvas RTS 引擎）
+   │  https://sanguo.<子域>.workers.dev
    ▼
 Cloudflare Workers（src/index.js）
-   ├── 静态资源路由 → public/（HTML/CSS/JS）
-   └── /api/* 接口   → D1 数据库（sanguo-db）
-        ├── 注册 / 游戏状态（自动结算离线产出）
-        ├── 练兵 / 招募武将 / 攻城
-        └── 排行榜
+   ├── 静态资源 → public/（index.html / style.css / app.js）
+   └── /api/*   → D1（sanguo-db）
+        ├── /api/register  注册 / 登录
+        ├── /api/state     读档 + 离线结算
+        ├── /api/action    build / demolish / train / deployHero / mine / sync / recruit
+        └── /api/leaderboard
 ```
 
-- 免费额度参考：Workers 10 万请求/天、D1 5GB 存储 + 500 万行读/天，个人小游戏完全够用。
-- 无任何外部依赖：字体、图标、地图全部自绘，纯 HTML/CSS/JS。
+- 实时战斗**全部在前端模拟**（Canvas 2D，每帧更新、不依赖服务器），后端只存盘，所以免费额度非常抗造
+- 无外部依赖：字体用系统衬线字体，图标全部文字自绘
+- 免费额度参考：Workers 10 万请求/天、D1 5GB 存储 + 500 万行读/天
 
----
-
-## 目录结构
+### 目录
 
 ```
 sanguo/
-├── wrangler.toml        # 部署配置 + 全部环境变量 + D1 绑定
+├── wrangler.toml     # 部署配置 + 环境变量 + D1 绑定
 ├── package.json
-├── README.md
-├── public/              # 前端（静态资源）
-│   ├── index.html
-│   ├── style.css
-│   └── app.js
-├── src/                 # 后端（Worker）
-│   ├── index.js         # 路由 + API + D1 访问
-│   ├── data.js          # 十三州地图 + 武将卡池
-│   └── game.js          # 战斗/产出/招募纯逻辑
+├── public/
+│   ├── index.html    # 登录层 / 顶栏 / 侧栏 / canvas
+│   ├── style.css     # 古风样式
+│   └── app.js        # Canvas RTS 引擎（寻路、战斗、渲染、UI）
+├── src/
+│   ├── index.js      # 路由 + API + D1
+│   ├── data.js       # 地图 / 十三州 / 建筑 / 兵种 / 武将卡池（单一数据源）
+│   └── game.js       # 基地初始化 / 离线结算 / 归一化 / 抽卡
 └── db/
-    └── schema.sql       # 数据库初始化脚本（3 张表）
+    └── schema.sql    # 3 张表 + 2 个索引
 ```
 
 ---
 
-## 本地开发
+## 十二、部署
+
+前置：Node.js ≥ 18。
 
 ```bash
-npm install
-# 初始化本地 D1 数据库
-npx wrangler d1 execute sanguo-db --local --file=./db/schema.sql
-# 启动本地服务（默认 http://localhost:8787）
-npx wrangler dev
+npm install -g wrangler
+wrangler login          # 或使用 CLOUDFLARE_API_TOKEN
+
+wrangler d1 create sanguo-db          # 把输出的 database_id 填进 wrangler.toml
+wrangler d1 execute sanguo-db --remote --file=./db/schema.sql
+wrangler deploy
 ```
 
-> 注意：本地运行前，`wrangler.toml` 里的 `database_id` 可先保持占位符，`--local` 模式会自动用本地 SQLite 模拟；部署远程才必须替换。
+### 三个必须注意的坑
+
+1. **`database_id` 必须替换**
+   `wrangler.toml` 里 `PASTE_YOUR_D1_DATABASE_ID_HERE` 不换掉，部署会报 `binding DB of type d1 must have a valid database_id specified [code: 10021]`。
+
+2. **表结构必须含 `base` 列**
+   若数据库是**旧版**建的（旧 `players` 表没有 `base` 列），`schema.sql` 里的 `CREATE TABLE IF NOT EXISTS` 会直接跳过，不会补列，于是 `/api/state` 报 500（Error 1101）。
+   自查：
+
+   ```bash
+   wrangler d1 execute sanguo-db --remote --command="PRAGMA table_info(players)"
+   ```
+
+   输出里必须有 `base | TEXT`。没有就重建（会清掉旧档）：
+
+   ```bash
+   wrangler d1 execute sanguo-db --remote --command="DROP TABLE IF EXISTS players; DROP TABLE IF EXISTS generals; DROP TABLE IF EXISTS battle_logs;"
+   wrangler d1 execute sanguo-db --remote --file=./db/schema.sql
+   ```
+
+3. **API Token 需要 D1 权限**
+   手机/浏览器登录回调常失败，推荐在 `dash.cloudflare.com/profile/api-tokens` 用「编辑 Cloudflare Workers」模板建 Token，再到令牌里补勾 `D1` 的「读取 + 编辑」权限，然后：
+
+   ```bash
+   setx CLOUDFLARE_API_TOKEN "你的token"     # Windows 永久
+   # 或临时： $env:CLOUDFLARE_API_TOKEN="你的token"
+   ```
 
 ---
 
-## 部署到 Cloudflare（免费）
+## 十三、环境变量
 
-前置：安装 [Node.js](https://nodejs.org) ≥ 18，然后 `npm install`（或全局 `npm i -g wrangler`）。
-
-### 第 1 步：登录
-```bash
-npx wrangler login
-```
-
-### 第 2 步：创建数据库
-```bash
-npx wrangler d1 create sanguo-db
-```
-执行后会输出类似：
-```
-✅ Successfully created DB 'sanguo-db' in region APAC
-Created your new D1 database.
-[[d1_databases]]
-binding = "DB"
-database_name = "sanguo-db"
-database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-```
-**把输出的 `database_id` 粘贴到 `wrangler.toml` 中**（搜索 `PASTE_YOUR_D1_DATABASE_ID_HERE` 替换即可，其余配置都已就绪）。
-
-### 第 3 步：初始化数据库（远程）
-```bash
-npx wrangler d1 execute sanguo-db --remote --file=./db/schema.sql
-```
-看到 `Executed 5 statements`（3 张表 + 2 个索引）即成功。
-
-> 数据库初始命令汇总（复制即用）：
-> ```bash
-> npx wrangler d1 create sanguo-db
-> npx wrangler d1 execute sanguo-db --remote --file=./db/schema.sql
-> ```
-
-### 第 4 步：部署
-```bash
-npx wrangler deploy
-```
-
-### 第 5 步：开玩
-打开输出的地址 `https://sanguo.<你的子域>.workers.dev`，输入主公名号出山。
-
-> 更新代码后重新 `npx wrangler deploy` 即可；改了 `wrangler.toml` 的环境变量同样需要重新部署生效。
-
----
-
-## 环境变量说明
-
-所有配置都集中在 `wrangler.toml`：
-
-| 变量 | 默认值 | 说明 |
+| 变量 | 默认 | 说明 |
 |---|---|---|
-| `BASE_SILVER` / `BASE_GRAIN` | 1500 | 初始银两 / 粮草 |
-| `BASE_TROOPS` / `BASE_MORALE` | 500 / 100 | 初始兵力 / 士气 |
-| `TRAIN_COST_SILVER` / `TRAIN_COST_GRAIN` | 100 / 80 | 练兵消耗 |
-| `TRAIN_GAIN_TROOPS` | 100 | 每次练兵新增兵力 |
-| `SILVER_PER_PROVINCE_PER_HOUR` | 20 | 每州每小时基础产银 |
-| `GRAIN_PER_PROVINCE_PER_HOUR` | 15 | 每州每小时基础产粮 |
-| `TROOPS_PER_PROVINCE_PER_HOUR` | 2 | 每州每小时基础募兵 |
-| `PRODUCTION_HOURS_CAP` | 12 | 离线产出最多累计小时数 |
-| `[[d1_databases]]` | — | D1 绑定（database_id 需替换） |
+| `APP_NAME` | 三国霸业 | 标题 |
+| `BASE_SILVER` | 1500 | 初始银两 |
+| `SILVER_PER_PROVINCE_PER_HOUR` | 20 | 每占一州每小时基础产银 |
+| `GRAIN_PER_PROVINCE_PER_HOUR` | 15 | 每占一州每小时产粮（保留字段） |
+| `TROOPS_PER_PROVINCE_PER_HOUR` | 2 | 每占一州每小时募兵（保留字段） |
+| `PRODUCTION_HOURS_CAP` | 12 | 离线产出累计上限（小时） |
+
+> 数值平衡主要在 `src/data.js`：建筑造价、兵种属性、十三州守军与奖励都在那一个文件里改，改完重新部署即可。
 
 ---
 
-## 玩法说明
+## 十四、数据库结构
 
-- **起兵**：从豫州许昌出发，拥有初始资源与 500 兵马。
-- **资源**：每州每时产出银两/粮草/兵力，离线最多累计 12 小时；占领更多州产出更高。
-- **练兵**：消耗银两粮草补充兵力。
-- **武将**：花费银两招募武将，SSR 名将（5%）＞ SR 良将（25%）＞ R 勇将（70%）。武将武/御越高，攻城战力越强；忠诚过低会弃主离去。
-- **攻城**：只能攻打相邻州。战力 = 兵力 × 武将加成 × 士气加成，胜负带随机波动，胜则占州、缴获资源。
-- **胜利**：占领全部 13 州即一统天下，登顶「天下英豪榜」。
-
----
-
-## 数据库结构
-
-| 表 | 说明 |
+| 表 | 内容 |
 |---|---|
-| `players` | 主公资源、士气、占领州（JSON） |
-| `generals` | 麾下武将（稀有度/武/御/忠诚） |
-| `battle_logs` | 攻城战报 |
+| `players` | 主公名号、旧版资源字段（兼容保留）、`base`（基地存档 JSON：银两/建筑/部队/已占州/敌营血量） |
+| `generals` | 麾下武将：稀有度、武、防、忠、招募价 |
+| `battle_logs` | 占领战报：州名、结果、缴获、详情 |
 
-> 建表脚本 `db/schema.sql` 全部使用 `IF NOT EXISTS`，可重复执行。
+`base` 是唯一权威存档，其余旧字段仅供排行榜与兼容展示。
+
+---
+
+## 十五、已知限制
+
+- 单机 PvE：目前没有多人在线对抗，排行榜只比占领州数与银两
+- 敌军 AI 较简单：巡逻 + 就近追击，不会包抄或集结
+- 无音效、无手机端触控适配（建议用电脑浏览器玩）
+- 大营被毁只提示并移除建筑，暂不判定失败
