@@ -103,7 +103,7 @@ async function getFullState(db, playerId, vars) {
     await db.prepare('UPDATE players SET base=?, last_updated=? WHERE id=?').bind(JSON.stringify(base), base.lastUpdated, playerId).run();
   }
   const generals = await db
-    .prepare('SELECT id, name, tier, attack, defense, loyalty, cost, created_at FROM generals WHERE player_id=? ORDER BY (tier="SSR") DESC, (tier="SR") DESC, attack DESC')
+    .prepare("SELECT id, name, tier, attack, defense, loyalty, cost, created_at FROM generals WHERE player_id=? ORDER BY CASE tier WHEN 'SSR' THEN 1 WHEN 'SR' THEN 2 ELSE 3 END, attack DESC")
     .bind(playerId)
     .all();
   const battles = await db
